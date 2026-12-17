@@ -1,0 +1,167 @@
+// The ScreenCast portal calls, up to OpenPipeWireRemote.
+import "std/io";
+import "std/core";
+import "std/conv";
+import "std/mem";
+import "dbus/dbus";
+
+const PORTAL: string = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: string = "/org/freedesktop/portal/desktop";
+const CAST: string = "org.freedesktop.portal.ScreenCast";
+
+struct Wait {
+  done: bool;
+  code: uint32;
+  session: string;
+  node: uint32;
+  has_node: bool;
+}
+
+fn copy_str(s: string) -> string {
+  var p: uint8* = (uint8*)malloc((int64)s.length + 1);
+  if p == (uint8*)0 {
+    return "";
+  }
+  mem_copy((cstring)p, (cstring)s.chars, (int64)s.length);
+  return str_from_bytes((cstring)p, (int64)s.length);
+}
+
+fn on_response(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
+  var w: Wait* = (Wait*)data;
+  var it: DbusIter = dbus_iter(m);
+  w->code = dbus_get_u32(&it);
+  var results: DbusIter = dbus_enter(&it);
+  while dbus_iter_type(&results) != 0 {
+    var e: DbusIter = dbus_enter(&results);
+    var key: string = dbus_get_str(&e);
+    var v: DbusIter = dbus_enter(&e);
+    if key == "session_handle" {
+      w->session = copy_str(dbus_get_str(&v));
+    } else if key == "streams" {
+      var streams: DbusIter = dbus_enter(&v);
+      if dbus_iter_type(&streams) != 0 {
+        var first: DbusIter = dbus_enter(&streams);
+        w->node = dbus_get_u32(&first);
+        w->has_node = true;
+      }
+    }
+  }
+  w->done = true;
+}
+
+fn opt_str(m: DbusMsg*, key: string, v: string) {
+  dbus_open_dict(m);
+  dbus_put_str(m, key);
+  dbus_open_variant(m, "s");
+  dbus_put_str(m, v);
+  dbus_end(m);
+  dbus_end(m);
+}
+
+fn opt_u32(m: DbusMsg*, key: string, v: uint32) {
+  dbus_open_dict(m);
+  dbus_put_str(m, key);
+  dbus_open_variant(m, "u");
+  dbus_put_u32(m, v);
+  dbus_end(m);
+  dbus_end(m);
+}
+
+// The portal answers on a Request object whose path it builds from our
+// unique name and the token, so the match goes in before the call.
+fn request(c: DbusConn*, m: DbusMsg*, token: string, w: Wait*) -> bool {
+  var sender: string = dbus_unique_name(c);
+  var name: uint8[128];
+  var n: int64 = 0;
+  for i in 1..(int64)sender.length {
+    name[n] = if sender.chars[i] == (uint8)46 { (uint8)95 } else { sender.chars[i] };
+    n = n + 1;
+  }
+  var path: string = PORTAL_PATH + "/request/" + str_from_bytes((cstring)&name[0], n) + "/" + token;
+  var iface: string = "org.freedesktop.portal.Request";
+  var on: fn(DbusConn*, DbusMsg*, rawptr) -> void = &on_response;
+  var id: int64 = match (dbus_on_signal(c, PORTAL, path, iface, "Response", on, (rawptr)w)) {
+    case Ok(v): v,
+    case Err(e): {
+      println("AddMatch: {e.name}: {e.text}");
+      return false;
+    }
+  };
+  defer dbus_off_signal(c, id);
+  match (dbus_call(c, m, -1)) {
+    case Ok(r): {
+      dbus_msg_free(r);
+    }
+    case Err(e): {
+      println("{e.name}: {e.text}");
+      return false;
+    }
+  }
+  while !w->done {
+    if dbus_dispatch(c, -1) < 0 {
+      println("the bus went away");
+      return false;
+    }
+  }
+  if w->code != (uint32)0 {
+    println("the portal said no (response {w->code})");
+    return false;
+  }
+  return true;
+}
+
+// Returns the PipeWire remote fd and sets node, or prints why and returns -1.
+export fn screencast_open(c: DbusConn*, node: uint32*) -> int64 {
+  var w: Wait;
+
+  var m: DbusMsg* = dbus_new_call(PORTAL, PORTAL_PATH, CAST, "CreateSession");
+  dbus_open_array(m, "{{sv}");
+  opt_str(m, "handle_token", "vn1");
+  opt_str(m, "session_handle_token", "vnsession");
+  dbus_end(m);
+  if !request(c, m, "vn1", &w) {
+    return -1;
+  }
+  var session: string = w.session;
+
+  var empty: Wait;
+  w = empty;
+  m = dbus_new_call(PORTAL, PORTAL_PATH, CAST, "SelectSources");
+  dbus_put_path(m, session);
+  dbus_open_array(m, "{{sv}");
+  opt_str(m, "handle_token", "vn2");
+  opt_u32(m, "types", 3);
+  opt_u32(m, "cursor_mode", 4);
+  dbus_end(m);
+  if !request(c, m, "vn2", &w) {
+    return -1;
+  }
+
+  w = empty;
+  m = dbus_new_call(PORTAL, PORTAL_PATH, CAST, "Start");
+  dbus_put_path(m, session);
+  dbus_put_str(m, "");
+  dbus_open_array(m, "{{sv}");
+  opt_str(m, "handle_token", "vn3");
+  dbus_end(m);
+  if !request(c, m, "vn3", &w) || !w.has_node {
+    return -1;
+  }
+
+  m = dbus_new_call(PORTAL, PORTAL_PATH, CAST, "OpenPipeWireRemote");
+  dbus_put_path(m, session);
+  dbus_open_array(m, "{{sv}");
+  dbus_end(m);
+  var r: DbusMsg* = match (dbus_call(c, m, -1)) {
+    case Ok(v): v,
+    case Err(e): {
+      println("{e.name}: {e.text}");
+      return -1;
+    }
+  };
+  var it: DbusIter = dbus_iter(r);
+  var fd: int64 = dbus_get_fd(&it);
+  dbus_msg_free(r);
+  *node = w.node;
+  return fd;
+}

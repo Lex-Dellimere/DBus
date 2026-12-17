@@ -1,0 +1,416 @@
+// Calls, errors, signals, exported objects and fd passing on a private dbus-daemon.
+import "std/io";
+import "std/mem";
+import "std/core";
+import "std/conv";
+import "std/process";
+import "std/linux";
+import "std/linux_sys";
+import "dbus/dbus";
+import "tutil";
+
+const PATH: string = "/org/mettle/Test";
+const IFACE: string = "org.mettle.Test";
+const NAME: string = "org.mettle.Test";
+
+fn copy(it: DbusIter*, m: DbusMsg*) {
+  while true {
+    var t: int32 = dbus_iter_type(it);
+    switch (t) {
+      case 0: {
+        return;
+      }
+      case 121: { dbus_put_u8(m, dbus_get_u8(it)); }
+      case 98: { dbus_put_bool(m, dbus_get_bool(it)); }
+      case 110: { dbus_put_i16(m, dbus_get_i16(it)); }
+      case 113: { dbus_put_u16(m, dbus_get_u16(it)); }
+      case 105: { dbus_put_i32(m, dbus_get_i32(it)); }
+      case 117: { dbus_put_u32(m, dbus_get_u32(it)); }
+      case 120: { dbus_put_i64(m, dbus_get_i64(it)); }
+      case 116: { dbus_put_u64(m, dbus_get_u64(it)); }
+      case 100: { dbus_put_f64(m, dbus_get_f64(it)); }
+      case 115: { dbus_put_str(m, dbus_get_str(it)); }
+      case 111: { dbus_put_path(m, dbus_get_str(it)); }
+      case 103: { dbus_put_sig(m, dbus_get_str(it)); }
+      case 104: {
+        var fd: int64 = dbus_get_fd(it);
+        dbus_put_fd(m, fd);
+        linux_close(fd);
+      }
+      case 97: {
+        var s: string = dbus_iter_sig(it);
+        var sub: DbusIter = dbus_enter(it);
+        dbus_open_array(m, str_slice(s, 1, (int64)s.length - 1));
+        copy(&sub, m);
+        dbus_end(m);
+      }
+      case 40: {
+        var sub: DbusIter = dbus_enter(it);
+        dbus_open_struct(m);
+        copy(&sub, m);
+        dbus_end(m);
+      }
+      case 123: {
+        var sub: DbusIter = dbus_enter(it);
+        dbus_open_dict(m);
+        copy(&sub, m);
+        dbus_end(m);
+      }
+      default: {
+        var sub: DbusIter = dbus_enter(it);
+        dbus_open_variant(m, dbus_iter_sig(&sub));
+        copy(&sub, m);
+        dbus_end(m);
+      }
+    }
+  }
+}
+
+fn serve(c: DbusConn*, m: DbusMsg*, data: rawptr) -> DbusMsg* {
+  if m->member == "Echo" {
+    var r: DbusMsg* = dbus_new_return(m);
+    var it: DbusIter = dbus_iter(m);
+    copy(&it, r);
+    return r;
+  }
+  if m->member == "Fail" {
+    return dbus_new_error(m, "org.mettle.Test.Failed", "as asked");
+  }
+  if m->member == "WriteFd" {
+    var it: DbusIter = dbus_iter(m);
+    var fd: int64 = dbus_get_fd(&it);
+    var text: string = "through the bus";
+    linux_write(fd, text.chars, (int64)text.length);
+    linux_close(fd);
+    return dbus_new_return(m);
+  }
+  if m->member == "Emit" {
+    var s: DbusMsg* = dbus_new_signal(PATH, IFACE, "Tick");
+    dbus_put_u32(s, 7);
+    var _sent = dbus_send(c, s);
+    return dbus_new_return(m);
+  }
+  return (DbusMsg*)0;
+}
+
+struct Slot {
+  done: bool;
+  kind: int32;
+  body: uint8*;
+  len: int64;
+  sig: string;
+  err: string;
+}
+
+fn on_reply(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
+  var s: Slot* = (Slot*)data;
+  s->done = true;
+  s->kind = m->kind;
+  if m->kind == DBUS_ERROR {
+    t_str("error name", m->error_name, s->err);
+    return;
+  }
+  t_str("echo sig", m->sig, s->sig);
+  t_eq("echo len", m->len - m->body, s->len);
+  if m->len - m->body == s->len && s->len > 0 {
+    t_ok("echo bytes", mem_equal((cstring)&m->buf[m->body], (cstring)s->body, s->len) != 0);
+  }
+}
+
+// Sends m from a and serves it on b, both on this thread.
+fn round(a: DbusConn*, b: DbusConn*, m: DbusMsg*, s: Slot*) {
+  s->done = false;
+  match (dbus_call_async(a, m, &on_reply, (rawptr)s)) {
+    case Ok(v): {}
+    case Err(e): {
+      t_ok("send: " + e, false);
+      return;
+    }
+  }
+  for i in 0..500 {
+    dbus_dispatch(b, 5);
+    dbus_dispatch(a, 5);
+    if s->done {
+      return;
+    }
+  }
+  t_ok("reply in time", false);
+}
+
+fn echo(a: DbusConn*, b: DbusConn*, m: DbusMsg*) {
+  var s: Slot;
+  s.sig = m->sig;
+  s.len = m->len;
+  s.body = (uint8*)malloc(m->len + 1);
+  mem_copy((cstring)s.body, (cstring)m->buf, m->len);
+  var sigcopy: uint8[256];
+  mem_copy((cstring)&sigcopy[0], (cstring)m->sig.chars, (int64)m->sig.length);
+  s.sig = str_from_bytes((cstring)&sigcopy[0], (int64)m->sig.length);
+  round(a, b, m, &s);
+  t_eq("echo kind", (int64)s.kind, (int64)DBUS_METHOD_RETURN);
+  free(s.body);
+}
+
+fn call_to(member: string) -> DbusMsg* {
+  return dbus_new_call(NAME, PATH, IFACE, member);
+}
+
+fn all_types(m: DbusMsg*) {
+  dbus_put_u8(m, 200);
+  dbus_put_bool(m, true);
+  dbus_put_i16(m, -300);
+  dbus_put_u16(m, 60000);
+  dbus_put_i32(m, -70000);
+  dbus_put_u32(m, 4000000000);
+  dbus_put_i64(m, -5000000000);
+  dbus_put_u64(m, 18000000000000000000);
+  dbus_put_f64(m, 2.5);
+  dbus_put_str(m, "héllo");
+  dbus_put_path(m, "/a/b_c");
+  dbus_put_sig(m, "a{{sv}");
+  dbus_open_array(m, "{{sv}");
+  dbus_open_dict(m);
+  dbus_put_str(m, "n");
+  dbus_open_variant(m, "u");
+  dbus_put_u32(m, 42);
+  dbus_end(m);
+  dbus_end(m);
+  dbus_open_dict(m);
+  dbus_put_str(m, "nested");
+  dbus_open_variant(m, "v");
+  dbus_open_variant(m, "(xs)");
+  dbus_open_struct(m);
+  dbus_put_i64(m, 1);
+  dbus_put_str(m, "x");
+  dbus_end(m);
+  dbus_end(m);
+  dbus_end(m);
+  dbus_end(m);
+  dbus_end(m);
+  dbus_open_array(m, "(xs)");
+  dbus_end(m);
+  dbus_put_u8(m, 1);
+  dbus_open_array(m, "ad");
+  dbus_open_array(m, "d");
+  dbus_put_f64(m, 1.0);
+  dbus_end(m);
+  dbus_open_array(m, "d");
+  dbus_end(m);
+  dbus_end(m);
+  dbus_open_struct(m);
+  dbus_open_struct(m);
+  dbus_put_u8(m, 9);
+  dbus_end(m);
+  dbus_put_bool(m, false);
+  dbus_end(m);
+}
+
+fn read_types(m: DbusMsg*) {
+  var it: DbusIter = dbus_iter(m);
+  t_eq("u8", (int64)dbus_get_u8(&it), 200);
+  t_ok("bool", dbus_get_bool(&it));
+  t_eq("i16", (int64)dbus_get_i16(&it), -300);
+  t_eq("u16", (int64)dbus_get_u16(&it), 60000);
+  t_eq("i32", (int64)dbus_get_i32(&it), -70000);
+  t_eq("u32", (int64)dbus_get_u32(&it), 4000000000);
+  t_eq("i64", dbus_get_i64(&it), -5000000000);
+  t_ok("u64", dbus_get_u64(&it) == 18000000000000000000);
+  t_ok("f64", dbus_get_f64(&it) == 2.5);
+  t_str("str", dbus_get_str(&it), "héllo");
+  t_str("path", dbus_get_str(&it), "/a/b_c");
+  t_str("sig", dbus_get_str(&it), "a{{sv}");
+  t_str("dict sig", dbus_iter_sig(&it), "a{{sv}");
+  var d: DbusIter = dbus_enter(&it);
+  var e: DbusIter = dbus_enter(&d);
+  t_str("key", dbus_get_str(&e), "n");
+  var v: DbusIter = dbus_enter(&e);
+  t_eq("variant u32", (int64)dbus_get_u32(&v), 42);
+  dbus_skip(&d);
+  t_eq("dict end", (int64)dbus_iter_type(&d), 0);
+  var empty: DbusIter = dbus_enter(&it);
+  t_eq("empty array", (int64)dbus_iter_type(&empty), 0);
+  t_eq("after empty", (int64)dbus_get_u8(&it), 1);
+  dbus_skip(&it);
+  t_eq("wrong type", (int64)dbus_get_u32(&it), 0);
+  t_ok("wrong type flagged", !dbus_iter_ok(&it));
+}
+
+fn test_basics(a: DbusConn*, b: DbusConn*) {
+  t_ok("unique name", dbus_unique_name(a).length > 1 && dbus_unique_name(a)[0] == ':');
+  var bus: string = "org.freedesktop.DBus";
+  var get_id: DbusMsg* = dbus_new_call(bus, "/org/freedesktop/DBus", bus, "GetId");
+  var r: DbusMsg* = match (dbus_call(a, get_id, -1)) {
+    case Ok(v): v,
+    case Err(e): {
+      t_ok("GetId", false);
+      return;
+    }
+  };
+  var it: DbusIter = dbus_iter(r);
+  t_eq("bus id length", (int64)dbus_get_str(&it).length, 32);
+  dbus_msg_free(r);
+  match (dbus_call(a, dbus_new_call("org.nobody.Here", "/", "org.nobody.Here", "X"), -1)) {
+    case Ok(v): {
+      t_ok("unknown service fails", false);
+      dbus_msg_free(v);
+    }
+    case Err(e): {
+      t_str("unknown service", e.name, "org.freedesktop.DBus.Error.ServiceUnknown");
+    }
+  }
+  match (dbus_call(a, dbus_new_call("org.freedesktop.DBus", "bad path", "x.y", "Z"), -1)) {
+    case Ok(v): {
+      t_ok("bad path refused", false);
+    }
+    case Err(e): {
+      t_str("bad path", e.name, "org.freedesktop.DBus.Error.InvalidArgs");
+    }
+  }
+  match (dbus_request_name(b, NAME, DBUS_NAME_DO_NOT_QUEUE)) {
+    case Ok(code): {
+      t_eq("request name", (int64)code, (int64)DBUS_NAME_PRIMARY);
+    }
+    case Err(e): {
+      t_ok("request name", false);
+    }
+  }
+  match (dbus_request_name(a, NAME, DBUS_NAME_DO_NOT_QUEUE)) {
+    case Ok(code): {
+      t_eq("name taken", (int64)code, (int64)DBUS_NAME_EXISTS);
+    }
+    case Err(e): {
+      t_ok("name taken", false);
+    }
+  }
+  t_ok("export", dbus_export(b, PATH, IFACE, &serve, (rawptr)0));
+  t_ok("export twice", !dbus_export(b, PATH, IFACE, &serve, (rawptr)0));
+  t_ok("export bad path", !dbus_export(b, "nope", IFACE, &serve, (rawptr)0));
+}
+
+fn test_calls(a: DbusConn*, b: DbusConn*) {
+  var m: DbusMsg* = call_to("Echo");
+  all_types(m);
+  read_types(m);
+  echo(a, b, m);
+
+  m = call_to("Echo");
+  echo(a, b, m);
+
+  m = call_to("Echo");
+  dbus_open_array(m, "y");
+  for i in 0..3000000 {
+    dbus_put_u8(m, (uint8)(i & 255));
+  }
+  dbus_end(m);
+  echo(a, b, m);
+
+  var s: Slot;
+  s.err = "org.mettle.Test.Failed";
+  round(a, b, call_to("Fail"), &s);
+  t_eq("error kind", (int64)s.kind, (int64)DBUS_ERROR);
+  s.err = "org.freedesktop.DBus.Error.UnknownMethod";
+  round(a, b, call_to("Nope"), &s);
+  s.err = "org.freedesktop.DBus.Error.UnknownObject";
+  round(a, b, dbus_new_call(NAME, "/elsewhere", IFACE, "Echo"), &s);
+  s.err = "org.freedesktop.DBus.Error.UnknownInterface";
+  round(a, b, dbus_new_call(NAME, PATH, "org.other", "Echo"), &s);
+  s.err = "";
+  round(a, b, dbus_new_call(NAME, PATH, "org.freedesktop.DBus.Peer", "Ping"), &s);
+  t_eq("ping", (int64)s.kind, (int64)DBUS_METHOD_RETURN);
+
+  var bad: DbusMsg* = call_to("Echo");
+  dbus_open_struct(bad);
+  match (dbus_send(a, bad)) {
+    case Ok(v): { t_ok("open struct refused", false); }
+    case Err(e): { t_str("open struct", e, "container left open"); }
+  }
+  bad = call_to("Echo");
+  dbus_open_array(bad, "u");
+  dbus_put_str(bad, "x");
+  dbus_end(bad);
+  match (dbus_send(a, bad)) {
+    case Ok(v): { t_ok("wrong element refused", false); }
+    case Err(e): { t_str("wrong element", e, "body does not match its signature"); }
+  }
+}
+
+fn test_fds(a: DbusConn*, b: DbusConn*) {
+  var p: int32[2];
+  t_eq("pipe", syscall(LINUX_SYS_PIPE2, &p[0], 524288), 0);
+  var m: DbusMsg* = call_to("WriteFd");
+  dbus_put_fd(m, (int64)p[1]);
+  linux_close((int64)p[1]);
+  var s: Slot;
+  round(a, b, m, &s);
+  t_eq("fd call", (int64)s.kind, (int64)DBUS_METHOD_RETURN);
+  var buf: uint8[64];
+  var n: int64 = linux_read((int64)p[0], &buf[0], 64);
+  t_str("fd text", str_from_bytes((cstring)&buf[0], if n < 0 { 0 } else { n }), "through the bus");
+  linux_close((int64)p[0]);
+
+  t_eq("pipe 2", syscall(LINUX_SYS_PIPE2, &p[0], 524288), 0);
+  m = call_to("Echo");
+  dbus_put_u32(m, 5);
+  dbus_put_fd(m, (int64)p[0]);
+  echo(a, b, m);
+  linux_close((int64)p[0]);
+  linux_close((int64)p[1]);
+}
+
+var g_ticks: int32 = 0;
+var g_tick_value: int64 = 0;
+
+fn on_tick(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
+  var it: DbusIter = dbus_iter(m);
+  g_tick_value = (int64)dbus_get_u32(&it);
+  g_ticks = g_ticks + 1;
+}
+
+fn test_signals(a: DbusConn*, b: DbusConn*) {
+  var id: int64 = match (dbus_on_signal(a, NAME, PATH, IFACE, "Tick", &on_tick, (rawptr)0)) {
+    case Ok(v): v,
+    case Err(e): {
+      t_ok("add match", false);
+      return;
+    }
+  };
+  var s: Slot;
+  round(a, b, call_to("Emit"), &s);
+  for i in 0..100 {
+    if g_ticks > 0 {
+      break;
+    }
+    dbus_dispatch(a, 10);
+  }
+  t_eq("signal seen", (int64)g_ticks, 1);
+  t_eq("signal value", g_tick_value, 7);
+  dbus_off_signal(a, id);
+  round(a, b, call_to("Emit"), &s);
+  for i in 0..20 {
+    dbus_dispatch(a, 10);
+  }
+  t_eq("signal after off", (int64)g_ticks, 1);
+  t_ok("no queue left", !dbus_pending(a));
+}
+
+fn main() -> int32 {
+  var d: Proc;
+  var addr: string = t_bus_start(&d);
+  if addr.length == 0 {
+    return 1;
+  }
+  var a: DbusConn* = t_connect(addr);
+  var b: DbusConn* = t_connect(addr);
+  if a == (DbusConn*)0 || b == (DbusConn*)0 {
+    t_bus_stop(&d);
+    return 1;
+  }
+  test_basics(a, b);
+  test_calls(a, b);
+  test_fds(a, b);
+  test_signals(a, b);
+  dbus_disconnect(a);
+  dbus_disconnect(b);
+  t_bus_stop(&d);
+  return t_done("bus");
+}

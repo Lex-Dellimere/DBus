@@ -1,0 +1,106 @@
+// Shared helpers for the test programs: checks, a seeded RNG, a private bus.
+import "std/io";
+import "std/mem";
+import "std/core";
+import "std/env";
+import "std/process";
+import "std/linux";
+import "dbus/dbus";
+
+var g_checks: int32 = 0;
+var g_fails: int32 = 0;
+
+export fn t_ok(name: string, cond: bool) {
+  g_checks = g_checks + 1;
+  if !cond {
+    g_fails = g_fails + 1;
+    println("FAIL {name}");
+  }
+}
+
+export fn t_eq(name: string, got: int64, want: int64) {
+  g_checks = g_checks + 1;
+  if got != want {
+    g_fails = g_fails + 1;
+    println("FAIL {name}: got {got}, want {want}");
+  }
+}
+
+export fn t_str(name: string, got: string, want: string) {
+  g_checks = g_checks + 1;
+  if got != want {
+    g_fails = g_fails + 1;
+    println("FAIL {name}: got '{got}', want '{want}'");
+  }
+}
+
+export fn t_done(what: string) -> int32 {
+  if g_fails > 0 {
+    println("{what}: {g_fails} of {g_checks} checks failed");
+    return 1;
+  }
+  println("{what}: {g_checks} checks passed");
+  return 0;
+}
+
+var g_rng: uint64 = 88172645463325252;
+
+export fn t_rand() -> uint64 {
+  g_rng = g_rng ^ (g_rng >> 12);
+  g_rng = g_rng ^ (g_rng << 25);
+  g_rng = g_rng ^ (g_rng >> 27);
+  return g_rng * (uint64)2685821657736338717;
+}
+
+export fn t_below(n: int64) -> int64 {
+  return (int64)(t_rand() % (uint64)n);
+}
+
+export fn t_sleep_ms(ms: int64) {
+  var ts: int64[2];
+  ts[0] = ms / 1000;
+  ts[1] = (ms % 1000) * 1000000;
+  linux_nanosleep(&ts[0], (int64*)0);
+}
+
+// Starts a private dbus-daemon and returns its address.
+export fn t_bus_start(p: Proc*) -> string {
+  var dir: string = env_get_or("MBUILD_TEST_TMP", env_get_or("XDG_RUNTIME_DIR", "."));
+  var addr: string = "unix:path=" + dir + "/test-bus";
+  var argv: string[] = new string[5];
+  argv[0] = "dbus-daemon";
+  argv[1] = "--session";
+  argv[2] = "--nofork";
+  argv[3] = "--nopidfile";
+  argv[4] = "--address=" + addr;
+  var o: ProcOptions;
+  proc_options_init(&o, argv);
+  o.stdout = PROC_NULL;
+  o.stderr = PROC_NULL;
+  if proc_spawn(&o, p) < 0 {
+    println("cannot start dbus-daemon");
+    return "";
+  }
+  return addr;
+}
+
+// Connects, retrying for up to 5 s while the daemon starts.
+export fn t_connect(addr: string) -> DbusConn* {
+  for i in 0..100 {
+    match (dbus_connect(addr)) {
+      case Ok(c): {
+        return c;
+      }
+      case Err(e): {
+        t_sleep_ms(50);
+      }
+    }
+  }
+  println("cannot connect to {addr}");
+  return (DbusConn*)0;
+}
+
+export fn t_bus_stop(p: Proc*) {
+  proc_send(p, PROC_SIGTERM);
+  proc_wait(p, (ProcStatus*)0);
+}

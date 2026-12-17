@@ -1,0 +1,23 @@
+// Asks the desktop portal for a screen stream and prints the PipeWire fd and node id.
+import "std/io";
+import "std/core";
+import "dbus/dbus";
+import "portal.mettle";
+
+fn main() -> int32 {
+  var c: DbusConn* = match (dbus_session()) {
+    case Ok(v): v,
+    case Err(e): {
+      println("connect: {e}");
+      return 1;
+    }
+  };
+  defer dbus_disconnect(c);
+  var node: uint32 = 0;
+  var fd: int64 = screencast_open(c, &node);
+  if fd < 0 {
+    return 1;
+  }
+  println("pipewire fd {fd} node {node}");
+  return 0;
+}

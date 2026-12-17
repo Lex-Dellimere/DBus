@@ -1,0 +1,188 @@
+// The screencast example's portal flow against a mock portal on a private bus.
+import "std/io";
+import "std/mem";
+import "std/core";
+import "std/conv";
+import "std/env";
+import "std/process";
+import "std/linux";
+import "std/linux_sys";
+import "dbus/dbus";
+import "tutil";
+import "../examples/screencast/portal.mettle";
+
+const DESKTOP: string = "/org/freedesktop/portal/desktop";
+const SESSION: string = "/org/freedesktop/portal/desktop/session/1_2/vnsession";
+
+struct Mock {
+  calls: int32;
+  cursor_mode: int64;
+  types: int64;
+  session_ok: bool;
+  opened: bool;
+  token: uint8[64];
+  token_len: int64;
+}
+
+fn read_options(it: DbusIter*, k: Mock*) {
+  var d: DbusIter = dbus_enter(it);
+  while dbus_iter_type(&d) != 0 {
+    var e: DbusIter = dbus_enter(&d);
+    var key: string = dbus_get_str(&e);
+    var v: DbusIter = dbus_enter(&e);
+    if key == "handle_token" {
+      var s: string = dbus_get_str(&v);
+      k->token_len = if s.length > 64 { 64 } else { (int64)s.length };
+      mem_copy((cstring)&k->token[0], (cstring)s.chars, k->token_len);
+    } else if key == "cursor_mode" {
+      k->cursor_mode = (int64)dbus_get_u32(&v);
+    } else if key == "types" {
+      k->types = (int64)dbus_get_u32(&v);
+    }
+  }
+}
+
+fn request_path(m: DbusMsg*, k: Mock*) -> string {
+  var name: uint8[128];
+  var n: int64 = 0;
+  for i in 1..(int64)m->sender.length {
+    name[n] = if m->sender.chars[i] == (uint8)46 { (uint8)95 } else { m->sender.chars[i] };
+    n = n + 1;
+  }
+  var who: string = str_from_bytes((cstring)&name[0], n);
+  var token: string = str_from_bytes((cstring)&k->token[0], k->token_len);
+  return DESKTOP + "/request/" + who + "/" + token;
+}
+
+fn respond(c: DbusConn*, path: string, member: string) {
+  var s: DbusMsg* = dbus_new_signal(path, "org.freedesktop.portal.Request", "Response");
+  dbus_put_u32(s, 0);
+  dbus_open_array(s, "{{sv}");
+  if member == "CreateSession" {
+    dbus_open_dict(s);
+    dbus_put_str(s, "session_handle");
+    dbus_open_variant(s, "s");
+    dbus_put_str(s, SESSION);
+    dbus_end(s);
+    dbus_end(s);
+  } else if member == "Start" {
+    dbus_open_dict(s);
+    dbus_put_str(s, "streams");
+    dbus_open_variant(s, "a(ua{{sv})");
+    dbus_open_array(s, "(ua{{sv})");
+    dbus_open_struct(s);
+    dbus_put_u32(s, 42);
+    dbus_open_array(s, "{{sv}");
+    dbus_end(s);
+    dbus_end(s);
+    dbus_end(s);
+    dbus_end(s);
+    dbus_end(s);
+  }
+  dbus_end(s);
+  var _sent = dbus_send(c, s);
+}
+
+fn portal(c: DbusConn*, m: DbusMsg*, data: rawptr) -> DbusMsg* {
+  var k: Mock* = (Mock*)data;
+  k->calls = k->calls + 1;
+  var it: DbusIter = dbus_iter(m);
+  if m->member == "OpenPipeWireRemote" {
+    k->session_ok = k->session_ok && dbus_get_str(&it) == SESSION;
+    var p: int32[2];
+    syscall(LINUX_SYS_PIPE2, &p[0], 524288);
+    var r: DbusMsg* = dbus_new_return(m);
+    dbus_put_fd(r, (int64)p[0]);
+    linux_close((int64)p[0]);
+    linux_close((int64)p[1]);
+    k->opened = true;
+    return r;
+  }
+  if m->member == "CreateSession" {
+    k->session_ok = true;
+  } else if m->member == "SelectSources" || m->member == "Start" {
+    k->session_ok = k->session_ok && dbus_get_str(&it) == SESSION;
+    if m->member == "Start" {
+      dbus_get_str(&it);
+    }
+  } else {
+    return (DbusMsg*)0;
+  }
+  read_options(&it, k);
+  var path: string = request_path(m, k);
+  respond(c, path, m->member);
+  var r: DbusMsg* = dbus_new_return(m);
+  dbus_put_path(r, path);
+  return r;
+}
+
+fn client(addr: string) -> int32 {
+  var c: DbusConn* = match (dbus_connect(addr)) {
+    case Ok(v): v,
+    case Err(e): {
+      println("connect: {e}");
+      return 1;
+    }
+  };
+  var node: uint32 = 0;
+  var fd: int64 = screencast_open(c, &node);
+  dbus_disconnect(c);
+  if fd < 0 {
+    return 1;
+  }
+  println("fd ok {fd >= 0} node {node}");
+  return 0;
+}
+
+fn main() -> int32 {
+  var args: string[4];
+  if env_args(&args[0], 4) > 2 && args[1] == "client" {
+    return client(args[2]);
+  }
+  var d: Proc;
+  var addr: string = t_bus_start(&d);
+  var b: DbusConn* = t_connect(addr);
+  if b == (DbusConn*)0 {
+    t_bus_stop(&d);
+    return 1;
+  }
+  match (dbus_request_name(b, "org.freedesktop.portal.Desktop", DBUS_NAME_DO_NOT_QUEUE)) {
+    case Ok(code): { t_eq("portal name", (int64)code, (int64)DBUS_NAME_PRIMARY); }
+    case Err(e): { t_ok("portal name", false); }
+  }
+  var k: Mock;
+  t_ok("export", dbus_export(b, DESKTOP, "org.freedesktop.portal.ScreenCast", &portal, (rawptr)&k));
+  var argv: string[] = new string[3];
+  argv[0] = "/proc/self/exe";
+  argv[1] = "client";
+  argv[2] = addr;
+  var o: ProcOptions;
+  proc_options_init(&o, argv);
+  o.stdout = PROC_PIPE;
+  var p: Proc;
+  t_ok("spawn client", proc_spawn(&o, &p) >= 0);
+  var st: ProcStatus;
+  var ended: bool = false;
+  for i in 0..1000 {
+    dbus_dispatch(b, 10);
+    if proc_try_wait(&p, &st) == 1 {
+      ended = true;
+      break;
+    }
+  }
+  t_ok("client ended", ended);
+  t_eq("client status", (int64)st.code, 0);
+  var buf: uint8[256];
+  var n: int64 = proc_read(p.stdout_fd, &buf[0], 255);
+  var out: string = str_from_bytes((cstring)&buf[0], if n < 0 { 0 } else { n });
+  t_str("client output", out, "fd ok true node 42\n");
+  t_eq("portal calls", (int64)k.calls, 4);
+  t_eq("cursor mode", k.cursor_mode, 4);
+  t_eq("types", k.types, 3);
+  t_ok("session handle", k.session_ok);
+  t_ok("remote opened", k.opened);
+  proc_close(&p);
+  dbus_disconnect(b);
+  t_bus_stop(&d);
+  return t_done("portal");
+}

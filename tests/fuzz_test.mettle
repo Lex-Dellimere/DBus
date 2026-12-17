@@ -1,0 +1,205 @@
+// Parses mutated messages: each must give an error or a message that reads
+// back cleanly. Run with --safe to catch any out of bounds access.
+import "std/io";
+import "std/mem";
+import "std/core";
+import "dbus/dbus";
+import "tutil";
+
+fn read_all(it: DbusIter*, depth: int32) -> int64 {
+  var n: int64 = 0;
+  while dbus_iter_type(it) != 0 && dbus_iter_ok(it) && n < 100000 {
+    var t: int32 = dbus_iter_type(it);
+    switch (t) {
+      case 97, 40, 123, 118: {
+        var sub: DbusIter = dbus_enter(it);
+        n = n + read_all(&sub, depth + 1);
+      }
+      case 115, 111, 103: { dbus_get_str(it); }
+      case 100: { dbus_get_f64(it); }
+      case 104: { dbus_skip(it); }
+      default: { dbus_skip(it); }
+    }
+    n = n + 1;
+  }
+  return n;
+}
+
+fn sample(k: int32) -> DbusMsg* {
+  var m: DbusMsg* = dbus_new_call("org.a.B", "/x/y", "org.a.B", "Go");
+  switch (k) {
+    case 0: {
+      dbus_put_str(m, "text");
+      dbus_put_u32(m, 7);
+      dbus_put_f64(m, 1.5);
+    }
+    case 1: {
+      dbus_open_array(m, "{{sv}");
+      for i in 0..4 {
+        dbus_open_dict(m);
+        dbus_put_str(m, "k");
+        dbus_open_variant(m, "a(ix)");
+        dbus_open_array(m, "(ix)");
+        dbus_open_struct(m);
+        dbus_put_i32(m, (int32)i);
+        dbus_put_i64(m, 9);
+        dbus_end(m);
+        dbus_end(m);
+        dbus_end(m);
+        dbus_end(m);
+      }
+      dbus_end(m);
+    }
+    case 2: {
+      dbus_put_path(m, "/a/b");
+      dbus_put_sig(m, "a(yv)");
+      dbus_open_variant(m, "v");
+      dbus_open_variant(m, "ay");
+      dbus_open_array(m, "y");
+      dbus_put_u8(m, 1);
+      dbus_put_u8(m, 2);
+      dbus_end(m);
+      dbus_end(m);
+      dbus_end(m);
+      dbus_put_bool(m, true);
+      dbus_put_i16(m, -2);
+      dbus_put_u16(m, 3);
+      dbus_put_u64(m, 99);
+    }
+    default: {
+      dbus_open_array(m, "aas");
+      dbus_open_array(m, "as");
+      dbus_open_array(m, "s");
+      dbus_put_str(m, "deep");
+      dbus_end(m);
+      dbus_end(m);
+      dbus_end(m);
+      dbus_open_struct(m);
+      dbus_put_u8(m, 1);
+      dbus_open_struct(m);
+      dbus_put_str(m, "z");
+      dbus_end(m);
+      dbus_end(m);
+    }
+  }
+  return m;
+}
+
+fn put_be32(p: uint8*, o: int64, v: int64) {
+  p[o] = (uint8)((v >> 24) & 255);
+  p[o + 1] = (uint8)((v >> 16) & 255);
+  p[o + 2] = (uint8)((v >> 8) & 255);
+  p[o + 3] = (uint8)(v & 255);
+}
+
+// A big-endian call to "/a" member "M" with body ("hi", 258), written by hand.
+fn big_endian() {
+  var b: uint8[68];
+  mem_zero((cstring)&b[0], 68);
+  b[0] = (uint8)66;
+  b[1] = (uint8)1;
+  b[3] = (uint8)1;
+  put_be32(&b[0], 4, 12);
+  put_be32(&b[0], 8, 1);
+  put_be32(&b[0], 12, 40);
+  b[16] = (uint8)1;
+  b[17] = (uint8)1;
+  b[18] = (uint8)111;
+  put_be32(&b[0], 20, 2);
+  b[24] = (uint8)47;
+  b[25] = (uint8)97;
+  b[32] = (uint8)3;
+  b[33] = (uint8)1;
+  b[34] = (uint8)115;
+  put_be32(&b[0], 36, 1);
+  b[40] = (uint8)77;
+  b[48] = (uint8)8;
+  b[49] = (uint8)1;
+  b[50] = (uint8)103;
+  b[52] = (uint8)2;
+  b[53] = (uint8)115;
+  b[54] = (uint8)117;
+  put_be32(&b[0], 56, 2);
+  b[60] = (uint8)104;
+  b[61] = (uint8)105;
+  put_be32(&b[0], 64, 258);
+  match (dbus_msg_parse(&b[0], 68)) {
+    case Ok(m): {
+      t_str("be member", m->member, "M");
+      t_str("be path", m->path, "/a");
+      var it: DbusIter = dbus_iter(m);
+      t_str("be str", dbus_get_str(&it), "hi");
+      t_eq("be u32", (int64)dbus_get_u32(&it), 258);
+      t_ok("be ok", dbus_iter_ok(&it));
+      dbus_msg_free(m);
+    }
+    case Err(e): {
+      t_ok("big endian: " + e, false);
+    }
+  }
+}
+
+fn main() -> int32 {
+  big_endian();
+  var enc: string[4];
+  for k in 0..4 {
+    var m: DbusMsg* = sample((int32)k);
+    enc[k] = match (dbus_msg_encode(m, 1)) {
+      case Ok(s): s,
+      case Err(e): {
+        t_ok("encode " + e, false);
+        return 1;
+      }
+    };
+    dbus_msg_free(m);
+    match (dbus_msg_parse(enc[k].chars, (int64)enc[k].length)) {
+      case Ok(r): {
+        var it: DbusIter = dbus_iter(r);
+        read_all(&it, 0);
+        t_ok("sample reads", dbus_iter_ok(&it));
+        dbus_msg_free(r);
+      }
+      case Err(e): {
+        t_ok("sample parses: " + e, false);
+      }
+    }
+  }
+  var buf: uint8* = (uint8*)malloc(4096);
+  if buf == (uint8*)0 {
+    return 1;
+  }
+  var parsed: int64 = 0;
+  var rounds: int64 = 200000;
+  for r in 0..rounds {
+    var src: string = enc[t_below(4)];
+    var n: int64 = (int64)src.length;
+    mem_copy((cstring)buf, (cstring)src.chars, n);
+    var edits: int64 = 1 + t_below(4);
+    for e in 0..edits {
+      var at: int64 = t_below(n);
+      switch ((int32)t_below(4)) {
+        case 0: { buf[at] = (uint8)t_below(256); }
+        case 1: { buf[at] = (uint8)(buf[at] ^ (uint8)(1 << t_below(8))); }
+        case 2: { buf[at] = (uint8)255; }
+        default: { buf[at] = (uint8)0; }
+      }
+    }
+    if t_below(8) == 0 {
+      n = 16 + t_below(n - 15);
+    }
+    match (dbus_msg_parse(buf, n)) {
+      case Ok(pm): {
+        var it: DbusIter = dbus_iter(pm);
+        read_all(&it, 0);
+        dbus_msg_free(pm);
+        parsed = parsed + 1;
+      }
+      case Err(e): {}
+    }
+  }
+  free(buf);
+  t_ok("some mutants parse", parsed > 0);
+  t_ok("most mutants fail", parsed < rounds);
+  println("fuzz: {rounds} rounds, {parsed} parsed");
+  return t_done("fuzz");
+}

@@ -1,0 +1,17 @@
+import "mbuild/api";
+
+fn project() {
+  mb_package("dbus", "0.1.0");
+  mb_meta("description", "D-Bus client and service library in pure Mettle");
+  mb_meta("license", "Apache-2.0");
+  mb_meta("repository", "https://github.com/Lex-Dellimere/DBus");
+  mb_import_root("src");
+  mb_bin("list_names", "examples/list_names/main.mettle");
+  mb_bin("screencast", "examples/screencast/main.mettle");
+  mb_profile("safe");
+  mb_set("safe", "true");
+  mb_test_set("*", "matrix", "debug, safe");
+}
+
+fn deps() {
+}

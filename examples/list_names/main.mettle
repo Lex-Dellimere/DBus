@@ -1,0 +1,25 @@
+// Prints the names on the session bus.
+import "std/io";
+import "std/core";
+import "dbus/dbus";
+
+fn main() -> int32 {
+  var c: DbusConn* = match (dbus_session()) {
+    case Ok(v): v,
+    case Err(e): return 1,
+  };
+  defer dbus_disconnect(c);
+  var bus: string = "org.freedesktop.DBus";
+  var m: DbusMsg* = dbus_new_call(bus, "/org/freedesktop/DBus", bus, "ListNames");
+  var r: DbusMsg* = match (dbus_call(c, m, -1)) {
+    case Ok(v): v,
+    case Err(e): return 1,
+  };
+  defer dbus_msg_free(r);
+  var it: DbusIter = dbus_iter(r);
+  var names: DbusIter = dbus_enter(&it);
+  while dbus_iter_type(&names) != 0 {
+    println(dbus_get_str(&names));
+  }
+  return 0;
+}

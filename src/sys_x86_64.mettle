@@ -1,0 +1,7 @@
+export const DBUS_SYS_CLOSE = 3;
+export const DBUS_SYS_SOCKET = 41;
+export const DBUS_SYS_CONNECT = 42;
+export const DBUS_SYS_SENDMSG = 46;
+export const DBUS_SYS_RECVMSG = 47;
+export const DBUS_SYS_FCNTL = 72;
+export const DBUS_SYS_GETUID = 102;
