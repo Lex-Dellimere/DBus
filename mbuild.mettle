@@ -1,7 +1,7 @@
 import "mbuild/api";
 
 fn project() {
-  mb_package("dbus", "0.2.0");
+  mb_package("dbus", "0.1.0");
   mb_meta("description", "D-Bus client and service library in pure Mettle");
   mb_meta("license", "Apache-2.0");
   mb_meta("repository", "https://github.com/Lex-Dellimere/DBus");
