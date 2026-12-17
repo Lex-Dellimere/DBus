@@ -239,7 +239,7 @@ fn test_basics(a: DbusConn*, b: DbusConn*) {
   t_ok("unique name", dbus_unique_name(a).length > 1 && dbus_unique_name(a)[0] == ':');
   var bus: string = "org.freedesktop.DBus";
   var get_id: DbusMsg* = dbus_new_call(bus, "/org/freedesktop/DBus", bus, "GetId");
-  var r: DbusMsg* = match (dbus_call(a, get_id, -1)) {
+  var r: DbusMsg* = match (dbus_call_msg(a, get_id, -1)) {
     case Ok(v): v,
     case Err(e): {
       t_ok("GetId", false);
@@ -249,7 +249,7 @@ fn test_basics(a: DbusConn*, b: DbusConn*) {
   var it: DbusIter = dbus_iter(r);
   t_eq("bus id length", (int64)dbus_get_str(&it).length, 32);
   dbus_msg_free(r);
-  match (dbus_call(a, dbus_new_call("org.nobody.Here", "/", "org.nobody.Here", "X"), -1)) {
+  match (dbus_call_msg(a, dbus_new_call("org.nobody.Here", "/", "org.nobody.Here", "X"), -1)) {
     case Ok(v): {
       t_ok("unknown service fails", false);
       dbus_msg_free(v);
@@ -258,7 +258,7 @@ fn test_basics(a: DbusConn*, b: DbusConn*) {
       t_str("unknown service", e.name, "org.freedesktop.DBus.Error.ServiceUnknown");
     }
   }
-  match (dbus_call(a, dbus_new_call("org.freedesktop.DBus", "bad path", "x.y", "Z"), -1)) {
+  match (dbus_call_msg(a, dbus_new_call("org.freedesktop.DBus", "bad path", "x.y", "Z"), -1)) {
     case Ok(v): {
       t_ok("bad path refused", false);
     }
@@ -360,9 +360,8 @@ fn test_fds(a: DbusConn*, b: DbusConn*) {
 var g_ticks: int32 = 0;
 var g_tick_value: int64 = 0;
 
-fn on_tick(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
-  var it: DbusIter = dbus_iter(m);
-  g_tick_value = (int64)dbus_get_u32(&it);
+fn on_tick(c: DbusConn*, args: DbusValue*, data: rawptr) -> void {
+  g_tick_value = (int64)dbus_as_u32(dbus_at(args, 0));
   g_ticks = g_ticks + 1;
 }
 
@@ -393,6 +392,85 @@ fn test_signals(a: DbusConn*, b: DbusConn*) {
   t_ok("no queue left", !dbus_pending(a));
 }
 
+
+fn test_values() {
+  var call: DbusMsg* = dbus_new_call(NAME, PATH, IFACE, "X");
+  call->serial = 5;
+  var bytes: DbusArg = dbus_array("y", dbus_u8(1), dbus_u8(2), dbus_u8(3));
+  var empty: DbusArg = dbus_array("(us)");
+  var pair: DbusArg = dbus_struct(dbus_i32(-4), dbus_str("four"));
+  var names: string[3] = ["a", "b", "c"];
+  var opts: DbusArg = dbus_dict(dbus_kv("node_id", dbus_u32(42)), dbus_kv("name", dbus_str("vn")),
+    dbus_kv("on", dbus_bool(true)), dbus_kv("scale", dbus_f64(1.25)), dbus_kv("pair", pair));
+  var nine: DbusArg = dbus_var(dbus_i64(-9));
+  var r: DbusMsg* = dbus_reply(call, dbus_u32(7), opts, dbus_strs(names), bytes, empty, nine);
+  dbus_msg_free(call);
+  var enc: string = match (dbus_msg_encode(r, 3)) {
+    case Ok(e): e,
+    case Err(e): {
+      t_ok("encode values: " + e, false);
+      return;
+    }
+  };
+  dbus_msg_free(r);
+  var m: DbusMsg* = match (dbus_msg_parse(enc.chars, (int64)enc.length)) {
+    case Ok(x): x,
+    case Err(e): {
+      t_ok("parse values: " + e, false);
+      return;
+    }
+  };
+  t_str("derived sig", m->sig, "ua{{sv}asaya(us)v");
+  var v: DbusValue* = dbus_args(m);
+  t_eq("arg count", dbus_len(v), 6);
+  t_eq("u", (int64)dbus_as_u32(dbus_at(v, 0)), 7);
+  var d: DbusValue* = dbus_at(v, 1);
+  t_eq("dict node_id", (int64)dbus_dict_u32(d, "node_id"), 42);
+  t_str("dict name", dbus_dict_str(d, "name"), "vn");
+  t_ok("dict on", dbus_dict_bool(d, "on"));
+  t_ok("dict scale", dbus_dict_f64(d, "scale") == 1.25);
+  t_eq("dict pair", (int64)dbus_as_i32(dbus_at(dbus_get(d, "pair"), 0)), -4);
+  t_str("dict pair str", dbus_as_str(dbus_at(dbus_get(d, "pair"), 1)), "four");
+  t_ok("dict missing", !dbus_has(d, "nope") && dbus_dict_u32(d, "nope") == (uint32)0);
+  t_eq("strs", dbus_len(dbus_at(v, 2)), 3);
+  t_str("strs 2", dbus_as_str(dbus_at(dbus_at(v, 2), 2)), "c");
+  var list: string[] = dbus_as_strings(dbus_at(v, 2));
+  t_ok("strings slice", list.length == 3 && list[1] == "b");
+  t_eq("strings of non-array", (int64)dbus_as_strings(dbus_at(v, 0)).length, 0);
+  var raw: string = dbus_as_bytes(dbus_at(v, 3));
+  t_ok("bytes", raw.length == 3 && raw.chars[0] == (uint8)1 && raw.chars[2] == (uint8)3);
+  t_eq("bytes len", dbus_len(dbus_at(v, 3)), 3);
+  t_eq("empty array", dbus_len(dbus_at(v, 4)), 0);
+  t_eq("variant unwrapped", dbus_as_int(dbus_at(v, 5)), -9);
+  t_ok("null chain", dbus_at(dbus_at(dbus_at(v, 9), 0), 0) == (DbusValue*)0);
+  dbus_free(v);
+  dbus_msg_free(m);
+  free(enc.chars);
+}
+
+fn test_high(a: DbusConn*, b: DbusConn*) {
+  var bus: string = "org.freedesktop.DBus";
+  var bp: string = "/org/freedesktop/DBus";
+  match (dbus_call(a, bus, bp, bus, "GetNameOwner", dbus_str(NAME))) {
+    case Ok(v): {
+      t_str("name owner", dbus_as_str(dbus_at(v, 0)), dbus_unique_name(b));
+      dbus_free(v);
+    }
+    case Err(e): { t_ok("GetNameOwner: " + e.text, false); }
+  }
+  match (dbus_call(a, bus, bp, bus, "NameHasOwner", dbus_str("org.nobody"))) {
+    case Ok(v): {
+      t_ok("no owner", !dbus_as_bool(dbus_at(v, 0)));
+      dbus_free(v);
+    }
+    case Err(e): { t_ok("NameHasOwner", false); }
+  }
+  match (dbus_call(a, bus, bp, bus, "GetNameOwner", dbus_str("org.nobody"))) {
+    case Ok(v): { t_ok("missing owner fails", false); }
+    case Err(e): { t_str("missing owner", e.name, "org.freedesktop.DBus.Error.NameHasNoOwner"); }
+  }
+}
+
 fn main() -> int32 {
   var d: Proc;
   var addr: string = t_bus_start(&d);
@@ -409,6 +487,8 @@ fn main() -> int32 {
   test_calls(a, b);
   test_fds(a, b);
   test_signals(a, b);
+  test_values();
+  test_high(a, b);
   dbus_disconnect(a);
   dbus_disconnect(b);
   t_bus_stop(&d);

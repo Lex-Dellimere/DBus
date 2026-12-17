@@ -1,4 +1,3230 @@
-// The dbus library: import "dbus/dbus".
-import "wire.mettle";
-import "msg.mettle";
-import "conn.mettle";
+// D-Bus client and service library: wire format, messages, connections and the call layer.
+import "std/mem";
+import "std/conv";
+import "std/core";
+import "std/env";
+import "std/math";
+import "std/utf8";
+import "std/linux";
+import "std/linux_sys";
+
+const DBUS_MAX_MSG: int64 = 134217728;
+const DBUS_MAX_ARRAY: int64 = 67108864;
+const DBUS_MAX_DEPTH: int32 = 64;
+
+export struct DbusIter {
+  p: uint8*;
+  pos: int64;
+  end: int64;
+  sig: uint8*;
+  spos: int64;
+  send: int64;
+  arr: bool;
+  fds: int32*;
+  nfds: int64;
+  bad: int32*;
+}
+
+struct DbusiWalk {
+  p: uint8*;
+  pos: int64;
+  end: int64;
+  swap: bool;
+  check: bool;
+  nfds: int64;
+}
+
+fn dbusi_rd16(p: uint8*, o: int64) -> int64 {
+  return (int64)p[o] | ((int64)p[o + 1] << 8);
+}
+
+fn dbusi_rd32(p: uint8*, o: int64) -> int64 {
+  return (int64)p[o] | ((int64)p[o + 1] << 8) | ((int64)p[o + 2] << 16) | ((int64)p[o + 3] << 24);
+}
+
+fn dbusi_rd64(p: uint8*, o: int64) -> int64 {
+  return dbusi_rd32(p, o) | (dbusi_rd32(p, o + 4) << 32);
+}
+
+fn dbusi_wr32(p: uint8*, o: int64, v: int64) {
+  p[o] = (uint8)(v & 255);
+  p[o + 1] = (uint8)((v >> 8) & 255);
+  p[o + 2] = (uint8)((v >> 16) & 255);
+  p[o + 3] = (uint8)((v >> 24) & 255);
+}
+
+// std/linux_sys lacks these three; socket() is 41 on x86_64 and 198 on aarch64.
+fn sys_sendmsg() -> int64 {
+  return if LINUX_SYS_SOCKET == 41 { 46 } else { 211 };
+}
+
+fn sys_recvmsg() -> int64 {
+  return if LINUX_SYS_SOCKET == 41 { 47 } else { 212 };
+}
+
+fn sys_getuid() -> int64 {
+  return if LINUX_SYS_SOCKET == 41 { 102 } else { 174 };
+}
+
+fn dbusi_dup(fd: int64) -> int64 {
+  return syscall(LINUX_SYS_FCNTL, fd, 1030, 3);
+}
+
+fn dbusi_close_fd(fd: int64) {
+  syscall(LINUX_SYS_CLOSE, fd);
+}
+
+fn dbusi_align(n: int64, a: int64) -> int64 {
+  return (n + a - 1) & ~(a - 1);
+}
+
+fn dbusi_align_of(t: int32) -> int64 {
+  return switch (t) {
+    case 110, 113: 2,
+    case 98, 105, 117, 104, 115, 111, 97: 4,
+    case 120, 116, 100, 40, 123: 8,
+    default: 1,
+  };
+}
+
+fn dbusi_basic(t: int32) -> bool {
+  return switch (t) {
+    case 121, 98, 110, 113, 105, 117, 120, 116, 100, 104, 115, 111, 103: true,
+    default: false,
+  };
+}
+
+fn byte_at(s: uint8*, i: int64) -> int32 {
+  return (int32)s[i];
+}
+
+// End of the complete type at pos, or -1. Depth limits are from the spec.
+fn dbusi_sig_end(s: uint8*, n: int64, pos: int64, ad: int32, sd: int32) -> int64 {
+  if pos >= n {
+    return -1;
+  }
+  var t: int32 = byte_at(s, pos);
+  if dbusi_basic(t) || t == 118 {
+    return pos + 1;
+  }
+  if t == 97 {
+    if ad >= 32 {
+      return -1;
+    }
+    if pos + 1 < n && byte_at(s, pos + 1) == 123 {
+      if sd >= 32 || pos + 2 >= n || !dbusi_basic(byte_at(s, pos + 2)) {
+        return -1;
+      }
+      var e: int64 = dbusi_sig_end(s, n, pos + 3, ad + 1, sd + 1);
+      if e < 0 || e >= n || byte_at(s, e) != 125 {
+        return -1;
+      }
+      return e + 1;
+    }
+    return dbusi_sig_end(s, n, pos + 1, ad + 1, sd);
+  }
+  if t == 40 {
+    if sd >= 32 {
+      return -1;
+    }
+    var q: int64 = pos + 1;
+    if q >= n || byte_at(s, q) == 41 {
+      return -1;
+    }
+    while q < n && byte_at(s, q) != 41 {
+      q = dbusi_sig_end(s, n, q, ad, sd + 1);
+      if q < 0 {
+        return -1;
+      }
+    }
+    if q >= n {
+      return -1;
+    }
+    return q + 1;
+  }
+  return -1;
+}
+
+// A dict entry is only valid right after 'a', so it is measured from there.
+fn elem_end(s: uint8*, n: int64, pos: int64) -> int64 {
+  if pos > 0 && byte_at(s, pos) == 123 {
+    return dbusi_sig_end(s, n, pos - 1, 0, 0);
+  }
+  return dbusi_sig_end(s, n, pos, 0, 0);
+}
+
+fn dbusi_sig_ok(s: uint8*, n: int64) -> bool {
+  if n > 255 {
+    return false;
+  }
+  var pos: int64 = 0;
+  while pos < n {
+    pos = dbusi_sig_end(s, n, pos, 0, 0);
+    if pos < 0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn dbusi_single_ok(s: uint8*, n: int64) -> bool {
+  return n > 0 && n <= 255 && dbusi_sig_end(s, n, 0, 0, 0) == n;
+}
+
+export fn dbus_sig_valid(s: string) -> bool {
+  return dbusi_sig_ok(s.chars, (int64)s.length);
+}
+
+fn path_char(c: int32) -> bool {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn dbusi_path_ok(s: uint8*, n: int64) -> bool {
+  if n == 0 || byte_at(s, 0) != 47 {
+    return false;
+  }
+  if n == 1 {
+    return true;
+  }
+  if byte_at(s, n - 1) == 47 {
+    return false;
+  }
+  for i in 1..n {
+    var c: int32 = byte_at(s, i);
+    if c == 47 {
+      if byte_at(s, i - 1) == 47 {
+        return false;
+      }
+    } else if !path_char(c) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export fn dbus_path_valid(s: string) -> bool {
+  return dbusi_path_ok(s.chars, (int64)s.length);
+}
+
+fn wpad(w: DbusiWalk*, a: int64) -> bool {
+  var np: int64 = dbusi_align(w->pos, a);
+  if np > w->end {
+    return false;
+  }
+  if w->check {
+    while w->pos < np {
+      if w->p[w->pos] != (uint8)0 {
+        return false;
+      }
+      w->pos = w->pos + 1;
+    }
+  }
+  w->pos = np;
+  return true;
+}
+
+fn wfix(w: DbusiWalk*, n: int64) -> bool {
+  if !wpad(w, n) || w->pos + n > w->end {
+    return false;
+  }
+  if w->swap {
+    var a: int64 = w->pos;
+    var b: int64 = w->pos + n - 1;
+    while a < b {
+      var t: uint8 = w->p[a];
+      w->p[a] = w->p[b];
+      w->p[b] = t;
+      a = a + 1;
+      b = b - 1;
+    }
+  }
+  return true;
+}
+
+fn text_ok(p: uint8*, n: int64) -> bool {
+  if mem_find_byte((cstring)p, 0, n) >= 0 {
+    return false;
+  }
+  return utf8_valid(str_from_bytes((cstring)p, n));
+}
+
+// Checks (and with swap set, byte-swaps) one value of type s[spos]. Returns
+// the end of the type in s, or -1 for malformed data.
+fn dbusi_walk(w: DbusiWalk*, s: uint8*, sn: int64, spos: int64, depth: int32) -> int64 {
+  if depth > DBUS_MAX_DEPTH || spos >= sn {
+    return -1;
+  }
+  var t: int32 = byte_at(s, spos);
+  switch (t) {
+    case 121: {
+      if w->pos + 1 > w->end {
+        return -1;
+      }
+      w->pos = w->pos + 1;
+      return spos + 1;
+    }
+    case 110, 113: {
+      if !wfix(w, 2) {
+        return -1;
+      }
+      w->pos = w->pos + 2;
+      return spos + 1;
+    }
+    case 98, 105, 117, 104: {
+      if !wfix(w, 4) {
+        return -1;
+      }
+      var v: int64 = dbusi_rd32(w->p, w->pos);
+      if w->check && ((t == 98 && v > 1) || (t == 104 && v >= w->nfds)) {
+        return -1;
+      }
+      w->pos = w->pos + 4;
+      return spos + 1;
+    }
+    case 120, 116, 100: {
+      if !wfix(w, 8) {
+        return -1;
+      }
+      w->pos = w->pos + 8;
+      return spos + 1;
+    }
+    case 115, 111: {
+      if !wfix(w, 4) {
+        return -1;
+      }
+      var len: int64 = dbusi_rd32(w->p, w->pos);
+      w->pos = w->pos + 4;
+      if len > w->end - w->pos - 1 {
+        return -1;
+      }
+      var at: uint8* = &w->p[w->pos];
+      if w->check {
+        if w->p[w->pos + len] != (uint8)0 || !text_ok(at, len) {
+          return -1;
+        }
+        if t == 111 && !dbusi_path_ok(at, len) {
+          return -1;
+        }
+      }
+      w->pos = w->pos + len + 1;
+      return spos + 1;
+    }
+    case 103: {
+      if w->pos >= w->end {
+        return -1;
+      }
+      var len: int64 = (int64)w->p[w->pos];
+      if len > w->end - w->pos - 2 {
+        return -1;
+      }
+      if w->check {
+        if w->p[w->pos + 1 + len] != (uint8)0 || !dbusi_sig_ok(&w->p[w->pos + 1], len) {
+          return -1;
+        }
+      }
+      w->pos = w->pos + len + 2;
+      return spos + 1;
+    }
+    case 97: {
+      if !wfix(w, 4) {
+        return -1;
+      }
+      var len: int64 = dbusi_rd32(w->p, w->pos);
+      w->pos = w->pos + 4;
+      var e: int64 = dbusi_sig_end(s, sn, spos, 0, 0);
+      if len > DBUS_MAX_ARRAY || e < 0 || !wpad(w, dbusi_align_of(byte_at(s, spos + 1))) {
+        return -1;
+      }
+      var stop: int64 = w->pos + len;
+      if stop > w->end {
+        return -1;
+      }
+      if !w->check && !w->swap {
+        w->pos = stop;
+        return e;
+      }
+      var outer: int64 = w->end;
+      w->end = stop;
+      while w->pos < stop {
+        if dbusi_walk(w, s, sn, spos + 1, depth + 1) < 0 {
+          w->end = outer;
+          return -1;
+        }
+      }
+      w->end = outer;
+      return e;
+    }
+    case 40, 123: {
+      if !wpad(w, 8) {
+        return -1;
+      }
+      var close: int32 = if t == 40 { 41 } else { 125 };
+      var q: int64 = spos + 1;
+      while q < sn && byte_at(s, q) != close {
+        q = dbusi_walk(w, s, sn, q, depth + 1);
+        if q < 0 {
+          return -1;
+        }
+      }
+      if q >= sn {
+        return -1;
+      }
+      return q + 1;
+    }
+    case 118: {
+      if w->pos >= w->end {
+        return -1;
+      }
+      var len: int64 = (int64)w->p[w->pos];
+      if len > w->end - w->pos - 2 {
+        return -1;
+      }
+      var vs: uint8* = &w->p[w->pos + 1];
+      if !dbusi_single_ok(vs, len) {
+        return -1;
+      }
+      if w->check && w->p[w->pos + 1 + len] != (uint8)0 {
+        return -1;
+      }
+      w->pos = w->pos + len + 2;
+      if dbusi_walk(w, vs, len, 0, depth + 1) < 0 {
+        return -1;
+      }
+      return spos + 1;
+    }
+    default: {
+      return -1;
+    }
+  }
+}
+
+// Checks a whole body against a signature: every value present, nothing left over.
+fn dbusi_walk_all(w: DbusiWalk*, s: uint8*, sn: int64) -> bool {
+  var q: int64 = 0;
+  while q < sn {
+    q = dbusi_walk(w, s, sn, q, 0);
+    if q < 0 {
+      return false;
+    }
+  }
+  return w->pos == w->end;
+}
+
+fn dbusi_iter_make(
+    p: uint8*,
+    pos: int64,
+    end: int64,
+    sig: uint8*,
+    sn: int64,
+    bad: int32*
+) -> DbusIter {
+  var it: DbusIter;
+  it.p = p;
+  it.pos = pos;
+  it.end = end;
+  it.sig = sig;
+  it.spos = 0;
+  it.send = sn;
+  it.arr = false;
+  it.bad = bad;
+  return it;
+}
+
+export fn dbus_iter_type(it: DbusIter*) -> int32 {
+  if it->arr {
+    if it->pos >= it->end {
+      return 0;
+    }
+    return byte_at(it->sig, it->spos);
+  }
+  if it->spos >= it->send {
+    return 0;
+  }
+  return byte_at(it->sig, it->spos);
+}
+
+export fn dbus_iter_ok(it: DbusIter*) -> bool {
+  return *it->bad == 0;
+}
+
+fn ifail(it: DbusIter*) {
+  *it->bad = 1;
+}
+
+fn inext(it: DbusIter*) {
+  if !it->arr {
+    var e: int64 = dbusi_sig_end(it->sig, it->send, it->spos, 0, 0);
+    it->spos = if e < 0 { it->send } else { e };
+  }
+}
+
+fn ibegin(it: DbusIter*, t: int32, n: int64) -> bool {
+  if dbus_iter_type(it) != t {
+    ifail(it);
+    return false;
+  }
+  var np: int64 = dbusi_align(it->pos, dbusi_align_of(t));
+  if np + n > it->end {
+    ifail(it);
+    return false;
+  }
+  it->pos = np;
+  return true;
+}
+
+fn ifixed(it: DbusIter*, t: int32, n: int64) -> int64 {
+  if !ibegin(it, t, n) {
+    return 0;
+  }
+  var v: int64 = switch (n) {
+    case 1: (int64)it->p[it->pos],
+    case 2: dbusi_rd16(it->p, it->pos),
+    case 4: dbusi_rd32(it->p, it->pos),
+    default: dbusi_rd64(it->p, it->pos),
+  };
+  it->pos = it->pos + n;
+  inext(it);
+  return v;
+}
+
+export fn dbus_get_u8(it: DbusIter*) -> uint8 {
+  return (uint8)ifixed(it, 121, 1);
+}
+
+export fn dbus_get_bool(it: DbusIter*) -> bool {
+  return ifixed(it, 98, 4) != 0;
+}
+
+export fn dbus_get_i16(it: DbusIter*) -> int16 {
+  return (int16)ifixed(it, 110, 2);
+}
+
+export fn dbus_get_u16(it: DbusIter*) -> uint16 {
+  return (uint16)ifixed(it, 113, 2);
+}
+
+export fn dbus_get_i32(it: DbusIter*) -> int32 {
+  return (int32)ifixed(it, 105, 4);
+}
+
+export fn dbus_get_u32(it: DbusIter*) -> uint32 {
+  return (uint32)ifixed(it, 117, 4);
+}
+
+export fn dbus_get_i64(it: DbusIter*) -> int64 {
+  return ifixed(it, 120, 8);
+}
+
+export fn dbus_get_u64(it: DbusIter*) -> uint64 {
+  return (uint64)ifixed(it, 116, 8);
+}
+
+export fn dbus_get_f64(it: DbusIter*) -> float64 {
+  return f64_from_bits(ifixed(it, 100, 8));
+}
+
+export fn dbus_get_str(it: DbusIter*) -> string {
+  var t: int32 = dbus_iter_type(it);
+  var len: int64 = 0;
+  if t == 115 || t == 111 {
+    if ibegin(it, t, 4) {
+      len = dbusi_rd32(it->p, it->pos);
+      it->pos = it->pos + 4;
+    }
+  } else if t == 103 && it->pos < it->end {
+    len = (int64)it->p[it->pos];
+    it->pos = it->pos + 1;
+  } else {
+    ifail(it);
+  }
+  if *it->bad != 0 || len > it->end - it->pos - 1 {
+    ifail(it);
+    return "";
+  }
+  var s: string = str_from_bytes((cstring)&it->p[it->pos], len);
+  it->pos = it->pos + len + 1;
+  inext(it);
+  return s;
+}
+
+// A duplicate of the descriptor, which the caller closes; -1 on error.
+export fn dbus_get_fd(it: DbusIter*) -> int64 {
+  var i: int64 = ifixed(it, 104, 4);
+  if *it->bad != 0 || i >= it->nfds {
+    ifail(it);
+    return -1;
+  }
+  var fd: int64 = dbusi_dup((int64)it->fds[i]);
+  if fd < 0 {
+    ifail(it);
+  }
+  return fd;
+}
+
+fn iskip_raw(it: DbusIter*) -> bool {
+  var w: DbusiWalk;
+  w.p = it->p;
+  w.pos = it->pos;
+  w.end = it->end;
+  w.nfds = it->nfds;
+  var e: int64 = dbusi_walk(&w, it->sig, it->send, it->spos, 0);
+  if e < 0 {
+    ifail(it);
+    return false;
+  }
+  it->pos = w.pos;
+  inext(it);
+  return true;
+}
+
+export fn dbus_skip(it: DbusIter*) {
+  if dbus_iter_type(it) == 0 {
+    ifail(it);
+    return;
+  }
+  iskip_raw(it);
+}
+
+// A reader for the array, struct, dict entry or variant at the cursor; the
+// cursor moves past it.
+export fn dbus_enter(it: DbusIter*) -> DbusIter {
+  var sub: DbusIter = *it;
+  sub.arr = false;
+  sub.spos = 0;
+  sub.send = 0;
+  var t: int32 = dbus_iter_type(it);
+  switch (t) {
+    case 97: {
+      if !ibegin(it, 97, 4) {
+        return sub;
+      }
+      var len: int64 = dbusi_rd32(it->p, it->pos);
+      var np: int64 = dbusi_align(it->pos + 4, dbusi_align_of(byte_at(it->sig, it->spos + 1)));
+      if len > it->end - np {
+        ifail(it);
+        return sub;
+      }
+      sub.pos = np;
+      sub.end = np + len;
+      sub.spos = it->spos + 1;
+      sub.send = it->send;
+      sub.arr = true;
+      it->pos = np + len;
+      inext(it);
+    }
+    case 40, 123: {
+      var e: int64 = elem_end(it->sig, it->send, it->spos);
+      if e < 0 || !ibegin(it, t, 0) {
+        ifail(it);
+        return sub;
+      }
+      sub.pos = it->pos;
+      sub.spos = it->spos + 1;
+      sub.send = e - 1;
+      iskip_raw(it);
+    }
+    case 118: {
+      if it->pos >= it->end {
+        ifail(it);
+        return sub;
+      }
+      var len: int64 = (int64)it->p[it->pos];
+      if len > it->end - it->pos - 2 {
+        ifail(it);
+        return sub;
+      }
+      sub.sig = &it->p[it->pos + 1];
+      sub.send = len;
+      sub.pos = it->pos + len + 2;
+      iskip_raw(it);
+    }
+    default: {
+      ifail(it);
+    }
+  }
+  return sub;
+}
+
+// The complete type at the cursor, such as "a{sv}"; empty at the end.
+export fn dbus_iter_sig(it: DbusIter*) -> string {
+  if dbus_iter_type(it) == 0 {
+    return "";
+  }
+  var e: int64 = elem_end(it->sig, it->send, it->spos);
+  if e < 0 {
+    return "";
+  }
+  return str_from_bytes((cstring)&it->sig[it->spos], e - it->spos);
+}
+
+export const DBUS_METHOD_CALL: int32 = 1;
+export const DBUS_METHOD_RETURN: int32 = 2;
+export const DBUS_ERROR: int32 = 3;
+export const DBUS_SIGNAL: int32 = 4;
+
+export const DBUS_NO_REPLY: int32 = 1;
+export const DBUS_NO_AUTO_START: int32 = 2;
+export const DBUS_INTERACTIVE: int32 = 4;
+
+struct DbusiFrame {
+  kind: int32;
+  start: int64;
+  data: int64;
+}
+
+export struct DbusMsg {
+  kind: int32;
+  flags: int32;
+  serial: uint32;
+  reply_serial: uint32;
+  path: string;
+  iface: string;
+  member: string;
+  error_name: string;
+  dest: string;
+  sender: string;
+  sig: string;
+  buf: uint8*;
+  len: int64;
+  cap: int64;
+  body: int64;
+  fds: int32*;
+  nfds: int64;
+  fdcap: int64;
+  want_fds: int64;
+  bad: int32;
+  swap: bool;
+  built: bool;
+  kept: bool;
+  werr: string;
+  sigbuf: uint8[256];
+  siglen: int64;
+  frames: DbusiFrame[64];
+  depth: int32;
+  quiet: int32;
+}
+
+fn msg_alloc() -> DbusMsg* {
+  return (DbusMsg*)alloc_zeroed(sizeof(DbusMsg));
+}
+
+fn keep(s: string) -> string {
+  var n: int64 = (int64)s.length;
+  if n == 0 {
+    return "";
+  }
+  var p: uint8* = (uint8*)malloc(n + 1);
+  if p == (uint8*)0 {
+    return "";
+  }
+  mem_copy((cstring)p, (cstring)s.chars, n);
+  p[n] = (uint8)0;
+  return str_from_bytes((cstring)p, n);
+}
+
+fn drop_kept(s: string) {
+  if s.length > 0 {
+    free(s.chars);
+  }
+}
+
+fn werr(m: DbusMsg*, e: string) {
+  if m->werr.length == (uint64)0 {
+    m->werr = e;
+  }
+}
+
+fn built(kind: int32, dest: string, path: string, iface: string, member: string) -> DbusMsg* {
+  var m: DbusMsg* = msg_alloc();
+  if m == (DbusMsg*)0 {
+    return m;
+  }
+  m->kind = kind;
+  m->built = true;
+  m->dest = keep(dest);
+  m->path = keep(path);
+  m->iface = keep(iface);
+  m->member = keep(member);
+  m->sig = str_from_bytes((cstring)&m->sigbuf[0], 0);
+  if path.length > 0 && !dbus_path_valid(path) {
+    werr(m, "bad object path");
+  }
+  return m;
+}
+
+export fn dbus_new_call(dest: string, path: string, iface: string, member: string) -> DbusMsg* {
+  return built(DBUS_METHOD_CALL, dest, path, iface, member);
+}
+
+export fn dbus_new_signal(path: string, iface: string, member: string) -> DbusMsg* {
+  return built(DBUS_SIGNAL, "", path, iface, member);
+}
+
+export fn dbus_new_return(call: DbusMsg*) -> DbusMsg* {
+  var m: DbusMsg* = built(DBUS_METHOD_RETURN, call->sender, "", "", "");
+  if m != (DbusMsg*)0 {
+    m->reply_serial = call->serial;
+    m->flags = DBUS_NO_REPLY;
+  }
+  return m;
+}
+
+export fn dbus_new_error(call: DbusMsg*, name: string, text: string) -> DbusMsg* {
+  var m: DbusMsg* = built(DBUS_ERROR, call->sender, "", "", "");
+  if m != (DbusMsg*)0 {
+    m->reply_serial = call->serial;
+    m->flags = DBUS_NO_REPLY;
+    m->error_name = keep(name);
+    if text.length > 0 {
+      dbus_put_str(m, text);
+    }
+  }
+  return m;
+}
+
+export fn dbus_msg_free(m: DbusMsg*) {
+  if m == (DbusMsg*)0 {
+    return;
+  }
+  if m->built {
+    drop_kept(m->dest);
+    drop_kept(m->path);
+    drop_kept(m->iface);
+    drop_kept(m->member);
+    drop_kept(m->error_name);
+  }
+  for i in 0..m->nfds {
+    dbusi_close_fd((int64)m->fds[i]);
+  }
+  if m->fds != (int32*)0 {
+    free(m->fds);
+  }
+  if m->buf != (uint8*)0 {
+    free(m->buf);
+  }
+  free(m);
+}
+
+fn grow(m: DbusMsg*, extra: int64) -> bool {
+  var need: int64 = m->len + extra;
+  if need <= m->cap {
+    return true;
+  }
+  if need > DBUS_MAX_MSG {
+    werr(m, "message too large");
+    return false;
+  }
+  var nc: int64 = if m->cap < 64 { 64 } else { m->cap * 2 };
+  while nc < need {
+    nc = nc * 2;
+  }
+  var p: uint8* = (uint8*)realloc(m->buf, nc);
+  if p == (uint8*)0 {
+    werr(m, "out of memory");
+    return false;
+  }
+  m->buf = p;
+  m->cap = nc;
+  return true;
+}
+
+fn pad(m: DbusMsg*, a: int64) -> bool {
+  var np: int64 = dbusi_align(m->len, a);
+  if !grow(m, np - m->len + 8) {
+    return false;
+  }
+  while m->len < np {
+    m->buf[m->len] = (uint8)0;
+    m->len = m->len + 1;
+  }
+  return true;
+}
+
+fn sig_add(m: DbusMsg*, s: uint8*, n: int64) -> bool {
+  if m->quiet > 0 {
+    return true;
+  }
+  if m->siglen + n > 255 {
+    werr(m, "signature longer than 255");
+    return false;
+  }
+  for i in 0..n {
+    m->sigbuf[m->siglen + i] = s[i];
+  }
+  m->siglen = m->siglen + n;
+  m->sig.length = m->siglen;
+  return true;
+}
+
+fn sig_add1(m: DbusMsg*, t: int32) -> bool {
+  var b: uint8 = (uint8)t;
+  return sig_add(m, &b, 1);
+}
+
+fn put_le(m: DbusMsg*, v: int64, n: int64) {
+  for i in 0..n {
+    m->buf[m->len + i] = (uint8)((v >> (i * 8)) & 255);
+  }
+  m->len = m->len + n;
+}
+
+fn put_fixed(m: DbusMsg*, t: int32, n: int64, v: int64) {
+  if !sig_add1(m, t) || !pad(m, n) || !grow(m, n) {
+    return;
+  }
+  put_le(m, v, n);
+}
+
+export fn dbus_put_u8(m: DbusMsg*, v: uint8) {
+  put_fixed(m, 121, 1, (int64)v);
+}
+
+export fn dbus_put_bool(m: DbusMsg*, v: bool) {
+  put_fixed(m, 98, 4, if v { 1 } else { 0 });
+}
+
+export fn dbus_put_i16(m: DbusMsg*, v: int16) {
+  put_fixed(m, 110, 2, (int64)v);
+}
+
+export fn dbus_put_u16(m: DbusMsg*, v: uint16) {
+  put_fixed(m, 113, 2, (int64)v);
+}
+
+export fn dbus_put_i32(m: DbusMsg*, v: int32) {
+  put_fixed(m, 105, 4, (int64)v);
+}
+
+export fn dbus_put_u32(m: DbusMsg*, v: uint32) {
+  put_fixed(m, 117, 4, (int64)v);
+}
+
+export fn dbus_put_i64(m: DbusMsg*, v: int64) {
+  put_fixed(m, 120, 8, v);
+}
+
+export fn dbus_put_u64(m: DbusMsg*, v: uint64) {
+  put_fixed(m, 116, 8, (int64)v);
+}
+
+export fn dbus_put_f64(m: DbusMsg*, v: float64) {
+  put_fixed(m, 100, 8, f64_bits(v));
+}
+
+fn put_text(m: DbusMsg*, t: int32, s: string) {
+  var n: int64 = (int64)s.length;
+  if !sig_add1(m, t) || !pad(m, 4) || !grow(m, n + 5) {
+    return;
+  }
+  put_le(m, n, 4);
+  mem_copy((cstring)&m->buf[m->len], (cstring)s.chars, n);
+  m->buf[m->len + n] = (uint8)0;
+  m->len = m->len + n + 1;
+}
+
+export fn dbus_put_str(m: DbusMsg*, s: string) {
+  put_text(m, 115, s);
+}
+
+export fn dbus_put_path(m: DbusMsg*, s: string) {
+  if !dbus_path_valid(s) {
+    werr(m, "bad object path");
+  }
+  put_text(m, 111, s);
+}
+
+export fn dbus_put_sig(m: DbusMsg*, s: string) {
+  var n: int64 = (int64)s.length;
+  if !dbus_sig_valid(s) {
+    werr(m, "bad signature");
+    return;
+  }
+  if !sig_add1(m, 103) || !grow(m, n + 2) {
+    return;
+  }
+  m->buf[m->len] = (uint8)n;
+  mem_copy((cstring)&m->buf[m->len + 1], (cstring)s.chars, n);
+  m->buf[m->len + 1 + n] = (uint8)0;
+  m->len = m->len + n + 2;
+}
+
+// Sends a duplicate of fd; the caller keeps its own.
+export fn dbus_put_fd(m: DbusMsg*, fd: int64) {
+  if m->nfds >= 253 {
+    werr(m, "too many descriptors");
+    return;
+  }
+  var d: int64 = dbusi_dup(fd);
+  if d < 0 {
+    werr(m, "cannot duplicate descriptor");
+    return;
+  }
+  if m->nfds == m->fdcap {
+    var nc: int64 = if m->fdcap == 0 { 4 } else { m->fdcap * 2 };
+    var p: int32* = (int32*)realloc(m->fds, nc * 4);
+    if p == (int32*)0 {
+      dbusi_close_fd(d);
+      werr(m, "out of memory");
+      return;
+    }
+    m->fds = p;
+    m->fdcap = nc;
+  }
+  m->fds[m->nfds] = (int32)d;
+  m->nfds = m->nfds + 1;
+  put_fixed(m, 104, 4, m->nfds - 1);
+}
+
+fn push(m: DbusMsg*, kind: int32, start: int64) -> bool {
+  if m->depth >= 64 {
+    werr(m, "containers nested too deep");
+    return false;
+  }
+  m->frames[m->depth].kind = kind;
+  m->frames[m->depth].start = start;
+  m->frames[m->depth].data = m->len;
+  m->depth = m->depth + 1;
+  return true;
+}
+
+export fn dbus_open_array(m: DbusMsg*, elem: string) {
+  var n: int64 = (int64)elem.length;
+  var whole: uint8[256];
+  whole[0] = (uint8)97;
+  for i in 0..n {
+    if i < 255 {
+      whole[i + 1] = elem.chars[i];
+    }
+  }
+  if n == 0 || !dbusi_single_ok(&whole[0], n + 1) {
+    werr(m, "bad array element signature");
+    return;
+  }
+  if !sig_add1(m, 97) || !sig_add(m, elem.chars, n) || !pad(m, 4) || !grow(m, 4) {
+    return;
+  }
+  var start: int64 = m->len;
+  put_le(m, 0, 4);
+  if !pad(m, dbusi_align_of((int32)elem[0])) {
+    return;
+  }
+  if push(m, 97, start) {
+    m->quiet = m->quiet + 1;
+  }
+}
+
+export fn dbus_open_struct(m: DbusMsg*) {
+  if sig_add1(m, 40) && pad(m, 8) {
+    push(m, 40, m->len);
+  }
+}
+
+export fn dbus_open_dict(m: DbusMsg*) {
+  if m->depth == 0 || m->frames[m->depth - 1].kind != 97 {
+    werr(m, "a dict entry belongs in an array");
+    return;
+  }
+  if pad(m, 8) {
+    push(m, 123, m->len);
+  }
+}
+
+export fn dbus_open_variant(m: DbusMsg*, sig: string) {
+  var n: int64 = (int64)sig.length;
+  if !dbusi_single_ok(sig.chars, n) {
+    werr(m, "bad variant signature");
+    return;
+  }
+  if !sig_add1(m, 118) || !grow(m, n + 2) {
+    return;
+  }
+  var start: int64 = m->len;
+  m->buf[m->len] = (uint8)n;
+  mem_copy((cstring)&m->buf[m->len + 1], (cstring)sig.chars, n);
+  m->buf[m->len + 1 + n] = (uint8)0;
+  m->len = m->len + n + 2;
+  if push(m, 118, start) {
+    m->quiet = m->quiet + 1;
+  }
+}
+
+export fn dbus_end(m: DbusMsg*) {
+  if m->depth == 0 {
+    werr(m, "end without open");
+    return;
+  }
+  m->depth = m->depth - 1;
+  var f: DbusiFrame = m->frames[m->depth];
+  switch (f.kind) {
+    case 97: {
+      m->quiet = m->quiet - 1;
+      var n: int64 = m->len - f.data;
+      if n > DBUS_MAX_ARRAY {
+        werr(m, "array too large");
+      }
+      dbusi_wr32(m->buf, f.start, n);
+    }
+    case 40: {
+      sig_add1(m, 41);
+    }
+    case 118: {
+      m->quiet = m->quiet - 1;
+    }
+    default: {}
+  }
+}
+
+export fn dbus_iter(m: DbusMsg*) -> DbusIter {
+  var sn: int64 = (int64)m->sig.length;
+  var it: DbusIter = dbusi_iter_make(m->buf, m->body, m->len, m->sig.chars, sn, &m->bad);
+  it.fds = m->fds;
+  it.nfds = m->nfds;
+  return it;
+}
+
+// Empty when the built body is well formed, else what is wrong with it.
+fn dbusi_ready(m: DbusMsg*) -> string {
+  if m->werr.length > 0 {
+    return m->werr;
+  }
+  if m->depth != 0 {
+    return "container left open";
+  }
+  if m->len > DBUS_MAX_ARRAY {
+    return "message too large";
+  }
+  var w: DbusiWalk;
+  w.p = m->buf;
+  w.pos = 0;
+  w.end = m->len;
+  w.check = true;
+  w.nfds = m->nfds;
+  if !dbusi_walk_all(&w, m->sig.chars, (int64)m->sig.length) {
+    return "body does not match its signature";
+  }
+  var ok: bool = switch (m->kind) {
+    case 1: m->path.length > 0 && m->member.length > 0,
+    case 4: m->path.length > 0 && m->iface.length > 0 && m->member.length > 0,
+    case 3: m->error_name.length > 0,
+    default: true,
+  };
+  if !ok {
+    return "missing header field";
+  }
+  return "";
+}
+
+struct DbusiBuf {
+  p: uint8*;
+  len: int64;
+  cap: int64;
+}
+
+fn dbusi_buf_grow(b: DbusiBuf*, extra: int64) -> bool {
+  var need: int64 = b->len + extra;
+  if need <= b->cap {
+    return true;
+  }
+  var nc: int64 = if b->cap < 256 { 256 } else { b->cap * 2 };
+  while nc < need {
+    nc = nc * 2;
+  }
+  var p: uint8* = (uint8*)realloc(b->p, nc);
+  if p == (uint8*)0 {
+    return false;
+  }
+  b->p = p;
+  b->cap = nc;
+  return true;
+}
+
+fn bpad(b: DbusiBuf*, a: int64) {
+  while (b->len & (a - 1)) != 0 {
+    b->p[b->len] = (uint8)0;
+    b->len = b->len + 1;
+  }
+}
+
+fn bfield(b: DbusiBuf*, code: int32, t: int32, s: string) {
+  var n: int64 = (int64)s.length;
+  if n == 0 {
+    return;
+  }
+  if !dbusi_buf_grow(b, n + 24) {
+    return;
+  }
+  bpad(b, 8);
+  b->p[b->len] = (uint8)code;
+  b->p[b->len + 1] = (uint8)1;
+  b->p[b->len + 2] = (uint8)t;
+  b->p[b->len + 3] = (uint8)0;
+  b->len = b->len + 4;
+  if t == 103 {
+    b->p[b->len] = (uint8)n;
+    b->len = b->len + 1;
+  } else {
+    dbusi_wr32(b->p, b->len, n);
+    b->len = b->len + 4;
+  }
+  mem_copy((cstring)&b->p[b->len], (cstring)s.chars, n);
+  b->p[b->len + n] = (uint8)0;
+  b->len = b->len + n + 1;
+}
+
+fn bfield_u32(b: DbusiBuf*, code: int32, v: int64) {
+  if !dbusi_buf_grow(b, 16) {
+    return;
+  }
+  bpad(b, 8);
+  b->p[b->len] = (uint8)code;
+  b->p[b->len + 1] = (uint8)1;
+  b->p[b->len + 2] = (uint8)117;
+  b->p[b->len + 3] = (uint8)0;
+  dbusi_wr32(b->p, b->len + 4, v);
+  b->len = b->len + 8;
+}
+
+// Writes the header for m into b, padded to 8; false when memory runs out.
+fn dbusi_header(m: DbusMsg*, b: DbusiBuf*) -> bool {
+  b->len = 0;
+  if !dbusi_buf_grow(b, 16) {
+    return false;
+  }
+  b->p[0] = (uint8)108;
+  b->p[1] = (uint8)m->kind;
+  b->p[2] = (uint8)m->flags;
+  b->p[3] = (uint8)1;
+  dbusi_wr32(b->p, 4, m->len);
+  dbusi_wr32(b->p, 8, (int64)m->serial);
+  b->len = 16;
+  bfield(b, 1, 111, m->path);
+  bfield(b, 2, 115, m->iface);
+  bfield(b, 3, 115, m->member);
+  bfield(b, 4, 115, m->error_name);
+  if m->reply_serial != (uint32)0 {
+    bfield_u32(b, 5, (int64)m->reply_serial);
+  }
+  bfield(b, 6, 115, m->dest);
+  bfield(b, 8, 103, m->sig);
+  if m->nfds > 0 {
+    bfield_u32(b, 9, m->nfds);
+  }
+  dbusi_wr32(b->p, 12, b->len - 16);
+  if !dbusi_buf_grow(b, 8) {
+    return false;
+  }
+  bpad(b, 8);
+  return true;
+}
+
+// The whole message as bytes, header and body, in a block the caller frees.
+export fn dbus_msg_encode(m: DbusMsg*, serial: uint32) -> Result<string, string> {
+  var e: string = dbusi_ready(m);
+  if e.length > 0 {
+    return Err(e);
+  }
+  m->serial = serial;
+  var b: DbusiBuf;
+  if !dbusi_header(m, &b) || !dbusi_buf_grow(&b, m->len + 1) {
+    return Err("out of memory");
+  }
+  mem_copy((cstring)&b.p[b.len], (cstring)m->buf, m->len);
+  return Ok(str_from_bytes((cstring)b.p, b.len + m->len));
+}
+
+fn rd32e(p: uint8*, o: int64, swap: bool) -> int64 {
+  if swap {
+    return ((int64)p[o] << 24) | ((int64)p[o + 1] << 16) | ((int64)p[o + 2] << 8) | (int64)p[o + 3];
+  }
+  return dbusi_rd32(p, o);
+}
+
+// Total size of the message that starts at p (16 bytes at least), or -1.
+fn dbusi_frame_size(p: uint8*) -> int64 {
+  var c: int32 = (int32)p[0];
+  if c != 108 && c != 66 {
+    return -1;
+  }
+  var swap: bool = c == 66;
+  var body: int64 = rd32e(p, 4, swap);
+  var fields: int64 = rd32e(p, 12, swap);
+  if fields > DBUS_MAX_ARRAY || body > DBUS_MAX_MSG {
+    return -1;
+  }
+  var total: int64 = dbusi_align(16 + fields, 8) + body;
+  if total > DBUS_MAX_MSG {
+    return -1;
+  }
+  return total;
+}
+
+const HDR_SIG: string = "a(yv)";
+
+fn field_type(code: int32) -> int32 {
+  return switch (code) {
+    case 1: 111,
+    case 2, 3, 4, 6, 7: 115,
+    case 5, 9: 117,
+    case 8: 103,
+    default: 0,
+  };
+}
+
+// Takes ownership of buf (len bytes) and reads the header. The body is
+// checked later by dbusi_check_body, once the descriptors are attached.
+fn dbusi_parse_header(buf: uint8*, len: int64) -> Result<DbusMsg*, string> {
+  if len < 16 {
+    free(buf);
+    return Err("message too short");
+  }
+  var total: int64 = dbusi_frame_size(buf);
+  if total != len {
+    free(buf);
+    return Err("bad message length");
+  }
+  var swap: bool = (int32)buf[0] == 66;
+  if buf[3] != (uint8)1 {
+    free(buf);
+    return Err("unknown protocol version");
+  }
+  var m: DbusMsg* = msg_alloc();
+  if m == (DbusMsg*)0 {
+    free(buf);
+    return Err("out of memory");
+  }
+  m->buf = buf;
+  m->len = len;
+  m->cap = len;
+  m->swap = swap;
+  m->kind = (int32)buf[1];
+  m->flags = (int32)buf[2];
+  m->serial = (uint32)rd32e(buf, 8, swap);
+  var fend: int64 = 16 + rd32e(buf, 12, swap);
+  m->body = dbusi_align(fend, 8);
+  var w: DbusiWalk;
+  w.p = buf;
+  w.pos = 12;
+  w.end = fend;
+  w.swap = swap;
+  w.check = true;
+  if dbusi_walk(&w, HDR_SIG.chars, 5, 0, 0) < 0 || w.pos != fend {
+    dbus_msg_free(m);
+    return Err("bad header fields");
+  }
+  for i in fend..m->body {
+    if buf[i] != (uint8)0 {
+      dbus_msg_free(m);
+      return Err("bad header padding");
+    }
+  }
+  if swap {
+    buf[0] = (uint8)108;
+    dbusi_wr32(buf, 4, len - m->body);
+    dbusi_wr32(buf, 8, (int64)m->serial);
+  }
+  if m->serial == (uint32)0 {
+    dbus_msg_free(m);
+    return Err("zero serial");
+  }
+  var it: DbusIter = dbusi_iter_make(buf, 12, fend, HDR_SIG.chars, 5, &m->bad);
+  var arr: DbusIter = dbus_enter(&it);
+  while dbus_iter_type(&arr) != 0 && m->bad == 0 {
+    var st: DbusIter = dbus_enter(&arr);
+    var code: int32 = (int32)dbus_get_u8(&st);
+    var v: DbusIter = dbus_enter(&st);
+    var want: int32 = field_type(code);
+    if want == 0 {
+      continue;
+    }
+    if dbus_iter_type(&v) != want {
+      dbus_msg_free(m);
+      return Err("header field has the wrong type");
+    }
+    switch (code) {
+      case 1: { m->path = dbus_get_str(&v); }
+      case 2: { m->iface = dbus_get_str(&v); }
+      case 3: { m->member = dbus_get_str(&v); }
+      case 4: { m->error_name = dbus_get_str(&v); }
+      case 5: { m->reply_serial = dbus_get_u32(&v); }
+      case 6: { m->dest = dbus_get_str(&v); }
+      case 7: { m->sender = dbus_get_str(&v); }
+      case 8: { m->sig = dbus_get_str(&v); }
+      default: { m->want_fds = (int64)dbus_get_u32(&v); }
+    }
+  }
+  if m->bad != 0 {
+    dbus_msg_free(m);
+    return Err("bad header fields");
+  }
+  var ok: bool = switch (m->kind) {
+    case 1: m->path.length > 0 && m->member.length > 0,
+    case 2: m->reply_serial != (uint32)0,
+    case 3: m->reply_serial != (uint32)0 && m->error_name.length > 0,
+    case 4: m->path.length > 0 && m->iface.length > 0 && m->member.length > 0,
+    default: false,
+  };
+  if !ok {
+    dbus_msg_free(m);
+    return Err("missing or unknown header fields");
+  }
+  if m->want_fds > 253 {
+    dbus_msg_free(m);
+    return Err("too many descriptors");
+  }
+  return Ok(m);
+}
+
+fn dbusi_check_body(m: DbusMsg*) -> bool {
+  var w: DbusiWalk;
+  w.p = m->buf;
+  w.pos = m->body;
+  w.end = m->len;
+  w.swap = m->swap;
+  w.check = true;
+  w.nfds = m->nfds;
+  return dbusi_walk_all(&w, m->sig.chars, (int64)m->sig.length);
+}
+
+// Parses one whole message from n bytes, without descriptors.
+export fn dbus_msg_parse(p: uint8*, n: int64) -> Result<DbusMsg*, string> {
+  if n < 16 || n > DBUS_MAX_MSG {
+    return Err("bad message length");
+  }
+  var buf: uint8* = (uint8*)malloc(n);
+  if buf == (uint8*)0 {
+    return Err("out of memory");
+  }
+  mem_copy((cstring)buf, (cstring)p, n);
+  var m: DbusMsg* = match (dbusi_parse_header(buf, n)) {
+    case Ok(v): v,
+    case Err(e): return Err(e),
+  };
+  if m->want_fds != 0 {
+    dbus_msg_free(m);
+    return Err("message needs descriptors");
+  }
+  if !dbusi_check_body(m) {
+    dbus_msg_free(m);
+    return Err("body does not match its signature");
+  }
+  return Ok(m);
+}
+
+export const DBUS_NAME_PRIMARY: uint32 = 1;
+export const DBUS_NAME_IN_QUEUE: uint32 = 2;
+export const DBUS_NAME_EXISTS: uint32 = 3;
+export const DBUS_NAME_ALREADY_OWNER: uint32 = 4;
+
+export const DBUS_NAME_ALLOW_REPLACEMENT: uint32 = 1;
+export const DBUS_NAME_REPLACE_EXISTING: uint32 = 2;
+export const DBUS_NAME_DO_NOT_QUEUE: uint32 = 4;
+
+const BUS: string = "org.freedesktop.DBus";
+const BUS_PATH: string = "/org/freedesktop/DBus";
+const E_DISCONNECTED: string = "org.freedesktop.DBus.Error.Disconnected";
+const E_NO_REPLY: string = "org.freedesktop.DBus.Error.NoReply";
+const E_INVALID: string = "org.freedesktop.DBus.Error.InvalidArgs";
+
+export struct DbusError {
+  name: string;
+  text: string;
+}
+
+struct DbusiMatch {
+  id: int64;
+  rule: string;
+  sender: string;
+  path: string;
+  iface: string;
+  member: string;
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> void;
+  on_args: fn(DbusConn*, DbusValue*, rawptr) -> void;
+  decoded: bool;
+  data: rawptr;
+}
+
+struct DbusiObject {
+  path: string;
+  iface: string;
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> DbusMsg*;
+  data: rawptr;
+}
+
+struct DbusiPending {
+  serial: uint32;
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> void;
+  data: rawptr;
+}
+
+export struct DbusConn {
+  fd: int64;
+  serial: uint32;
+  name: string;
+  can_fds: bool;
+  dead: bool;
+  rbuf: uint8*;
+  rpos: int64;
+  rlen: int64;
+  rcap: int64;
+  rfds: int32*;
+  nrfds: int64;
+  rfdcap: int64;
+  q: DbusMsg**;
+  qhead: int64;
+  qlen: int64;
+  qcap: int64;
+  matches: DbusiMatch*;
+  nmatch: int64;
+  matchcap: int64;
+  next_id: int64;
+  objs: DbusiObject*;
+  nobj: int64;
+  objcap: int64;
+  pend: DbusiPending*;
+  npend: int64;
+  pendcap: int64;
+  hdr: DbusiBuf;
+  ebuf: DbusiBuf;
+}
+
+fn room(p: rawptr*, cap: int64*, n: int64, size: int64) -> bool {
+  if n < *cap {
+    return true;
+  }
+  var nc: int64 = if *cap < 8 { 8 } else { *cap * 2 };
+  var q: rawptr = realloc(*p, nc * size);
+  if q == (rawptr)0 {
+    return false;
+  }
+  *p = q;
+  *cap = nc;
+  return true;
+}
+
+
+
+fn bput(b: DbusiBuf*, s: string) -> bool {
+  var n: int64 = (int64)s.length;
+  if !dbusi_buf_grow(b, n + 1) {
+    return false;
+  }
+  mem_copy((cstring)&b->p[b->len], (cstring)s.chars, n);
+  b->len = b->len + n;
+  return true;
+}
+
+fn bview(b: DbusiBuf*, from: int64) -> string {
+  return str_from_bytes((cstring)&b->p[from], b->len - from);
+}
+
+fn err2(c: DbusConn*, name: string, text: string) -> DbusError {
+  c->ebuf.len = 0;
+  bput(&c->ebuf, name);
+  var n: int64 = c->ebuf.len;
+  bput(&c->ebuf, text);
+  var e: DbusError;
+  if c->ebuf.p == (uint8*)0 {
+    e.name = name;
+    e.text = "out of memory";
+    return e;
+  }
+  e.name = str_from_bytes((cstring)c->ebuf.p, n);
+  e.text = bview(&c->ebuf, n);
+  return e;
+}
+
+fn now_ms() -> int64 {
+  var ts: int64[2];
+  linux_clock_gettime(LINUX_CLOCK_MONOTONIC, &ts[0]);
+  return ts[0] * 1000 + ts[1] / 1000000;
+}
+
+fn wait_fd(fd: int64, events: int16, timeout_ms: int64) -> int64 {
+  var pfd: LinuxPollFd;
+  pfd.fd = (int32)fd;
+  pfd.events = events;
+  var ts: int64[2];
+  ts[0] = timeout_ms / 1000;
+  ts[1] = (timeout_ms % 1000) * 1000000;
+  var tp: int64* = if timeout_ms < 0 { (int64*)0 } else { &ts[0] };
+  var r: int64 = linux_ppoll(&pfd, 1, tp);
+  while r == -(int64)LINUX_EINTR {
+    r = linux_ppoll(&pfd, 1, tp);
+  }
+  return r;
+}
+
+fn send_raw(
+    c: DbusConn*,
+    a: uint8*,
+    an: int64,
+    b: uint8*,
+    bn: int64,
+    fds: int32*,
+    nfds: int64
+) -> bool {
+  var total: int64 = an + bn;
+  var sent: int64 = 0;
+  var cbuf: uint8[1040];
+  while sent < total {
+    var iov: int64[4];
+    var niov: int64 = 0;
+    if sent < an {
+      iov[0] = (int64)a + sent;
+      iov[1] = an - sent;
+      niov = 1;
+      if bn > 0 {
+        iov[2] = (int64)b;
+        iov[3] = bn;
+        niov = 2;
+      }
+    } else {
+      iov[0] = (int64)b + (sent - an);
+      iov[1] = total - sent;
+      niov = 1;
+    }
+    var msg: int64[7];
+    msg[0] = 0;
+    msg[1] = 0;
+    msg[2] = (int64)&iov[0];
+    msg[3] = niov;
+    msg[4] = 0;
+    msg[5] = 0;
+    msg[6] = 0;
+    if sent == 0 && nfds > 0 {
+      var clen: int64 = 16 + nfds * 4;
+      mem_zero((cstring)&cbuf[0], 1040);
+      dbusi_wr32(&cbuf[0], 0, clen);
+      dbusi_wr32(&cbuf[0], 8, 1);
+      dbusi_wr32(&cbuf[0], 12, 1);
+      for i in 0..nfds {
+        dbusi_wr32(&cbuf[0], 16 + i * 4, (int64)fds[i]);
+      }
+      msg[4] = (int64)&cbuf[0];
+      msg[5] = dbusi_align(clen, 8);
+    }
+    // MSG_NOSIGNAL: a closed bus gives EPIPE, not SIGPIPE.
+    var r: int64 = syscall(sys_sendmsg(), c->fd, &msg[0], 0x4000);
+    if r == -(int64)LINUX_EINTR {
+      continue;
+    }
+    if r == -(int64)LINUX_EAGAIN {
+      wait_fd(c->fd, (int16)LINUX_POLLOUT, 1000);
+      continue;
+    }
+    if r <= 0 {
+      c->dead = true;
+      return false;
+    }
+    sent = sent + r;
+  }
+  return true;
+}
+
+fn fail_conn(c: DbusConn*) {
+  c->dead = true;
+}
+
+fn push_fd(c: DbusConn*, fd: int64) {
+  if c->nrfds >= 1024 || !room((rawptr*)&c->rfds, &c->rfdcap, c->nrfds, 4) {
+    dbusi_close_fd(fd);
+    return;
+  }
+  c->rfds[c->nrfds] = (int32)fd;
+  c->nrfds = c->nrfds + 1;
+}
+
+// Reads what the socket has, waiting up to timeout_ms (-1 forever).
+fn fill(c: DbusConn*, timeout_ms: int64) {
+  if c->dead {
+    return;
+  }
+  if timeout_ms != 0 && wait_fd(c->fd, (int16)LINUX_POLLIN, timeout_ms) <= 0 {
+    return;
+  }
+  if c->rpos > 0 {
+    var left: int64 = c->rlen - c->rpos;
+    if left > 0 {
+      mem_move((cstring)c->rbuf, (cstring)&c->rbuf[c->rpos], left);
+    }
+    c->rlen = left;
+    c->rpos = 0;
+  }
+  if c->rcap - c->rlen < 4096 {
+    var nc: int64 = if c->rcap < 65536 { 65536 } else { c->rcap * 2 };
+    var p: uint8* = (uint8*)realloc(c->rbuf, nc);
+    if p == (uint8*)0 {
+      fail_conn(c);
+      return;
+    }
+    c->rbuf = p;
+    c->rcap = nc;
+  }
+  var iov: int64[2];
+  iov[0] = (int64)&c->rbuf[c->rlen];
+  iov[1] = c->rcap - c->rlen;
+  var cbuf: uint8[4096];
+  var msg: int64[7];
+  msg[0] = 0;
+  msg[1] = 0;
+  msg[2] = (int64)&iov[0];
+  msg[3] = 1;
+  msg[4] = (int64)&cbuf[0];
+  msg[5] = 4096;
+  msg[6] = 0;
+  // MSG_DONTWAIT | MSG_CMSG_CLOEXEC
+  var r: int64 = syscall(sys_recvmsg(), c->fd, &msg[0], 0x40 | 0x40000000);
+  if r == -(int64)LINUX_EAGAIN || r == -(int64)LINUX_EINTR {
+    return;
+  }
+  if r <= 0 {
+    fail_conn(c);
+    return;
+  }
+  c->rlen = c->rlen + r;
+  var clen: int64 = msg[5];
+  var o: int64 = 0;
+  while o + 16 <= clen {
+    var len: int64 = dbusi_rd64(&cbuf[0], o);
+    if len < 16 || o + len > clen {
+      break;
+    }
+    if dbusi_rd32(&cbuf[0], o + 8) == 1 && dbusi_rd32(&cbuf[0], o + 12) == 1 {
+      var n: int64 = (len - 16) / 4;
+      for i in 0..n {
+        push_fd(c, dbusi_rd32(&cbuf[0], o + 16 + i * 4));
+      }
+    }
+    o = o + dbusi_align(len, 8);
+  }
+  // MSG_CTRUNC: descriptors were lost, so the stream can no longer be trusted.
+  if (msg[6] & 8) != 0 {
+    fail_conn(c);
+  }
+}
+
+fn enqueue(c: DbusConn*, m: DbusMsg*) {
+  if c->qhead > 0 && c->qhead == c->qlen {
+    c->qhead = 0;
+    c->qlen = 0;
+  }
+  if !room((rawptr*)&c->q, &c->qcap, c->qlen, sizeof(DbusMsg*)) {
+    dbus_msg_free(m);
+    fail_conn(c);
+    return;
+  }
+  c->q[c->qlen] = m;
+  c->qlen = c->qlen + 1;
+}
+
+// Moves every whole message in the read buffer to the queue.
+fn parse_frames(c: DbusConn*) {
+  while !c->dead && c->rlen - c->rpos >= 16 {
+    var total: int64 = dbusi_frame_size(&c->rbuf[c->rpos]);
+    if total < 16 {
+      fail_conn(c);
+      return;
+    }
+    if c->rlen - c->rpos < total {
+      if total > c->rcap {
+        var left: int64 = c->rlen - c->rpos;
+        mem_move((cstring)c->rbuf, (cstring)&c->rbuf[c->rpos], left);
+        c->rlen = left;
+        c->rpos = 0;
+        var p: uint8* = (uint8*)realloc(c->rbuf, total + 4096);
+        if p == (uint8*)0 {
+          fail_conn(c);
+          return;
+        }
+        c->rbuf = p;
+        c->rcap = total + 4096;
+      }
+      return;
+    }
+    var buf: uint8* = (uint8*)malloc(total);
+    if buf == (uint8*)0 {
+      fail_conn(c);
+      return;
+    }
+    mem_copy((cstring)buf, (cstring)&c->rbuf[c->rpos], total);
+    c->rpos = c->rpos + total;
+    var m: DbusMsg* = match (dbusi_parse_header(buf, total)) {
+      case Ok(v): v,
+      case Err(e): {
+        fail_conn(c);
+        return;
+      }
+    };
+    if m->want_fds > c->nrfds {
+      dbus_msg_free(m);
+      fail_conn(c);
+      return;
+    }
+    if m->want_fds > 0 {
+      m->fds = (int32*)malloc(m->want_fds * 4);
+      if m->fds == (int32*)0 {
+        dbus_msg_free(m);
+        fail_conn(c);
+        return;
+      }
+      for i in 0..m->want_fds {
+        m->fds[i] = c->rfds[i];
+      }
+      m->nfds = m->want_fds;
+      m->fdcap = m->want_fds;
+      for i in m->want_fds..c->nrfds {
+        c->rfds[i - m->want_fds] = c->rfds[i];
+      }
+      c->nrfds = c->nrfds - m->want_fds;
+    }
+    if !dbusi_check_body(m) {
+      dbus_msg_free(m);
+      fail_conn(c);
+      return;
+    }
+    enqueue(c, m);
+  }
+}
+
+// Sends m and frees it. Returns the serial it went out with.
+export fn dbus_send(c: DbusConn*, m: DbusMsg*) -> Result<uint32, string> {
+  if m == (DbusMsg*)0 {
+    return Err("out of memory");
+  }
+  if c->dead {
+    dbus_msg_free(m);
+    return Err("disconnected");
+  }
+  var e: string = dbusi_ready(m);
+  if e.length > 0 {
+    dbus_msg_free(m);
+    return Err(e);
+  }
+  if m->nfds > 0 && !c->can_fds {
+    dbus_msg_free(m);
+    return Err("the bus does not pass descriptors");
+  }
+  c->serial = c->serial + (uint32)1;
+  if c->serial == (uint32)0 {
+    c->serial = 1;
+  }
+  m->serial = c->serial;
+  if !dbusi_header(m, &c->hdr) {
+    dbus_msg_free(m);
+    return Err("out of memory");
+  }
+  var ok: bool = send_raw(c, c->hdr.p, c->hdr.len, m->buf, m->len, m->fds, m->nfds);
+  dbus_msg_free(m);
+  if !ok {
+    return Err("disconnected");
+  }
+  return Ok(c->serial);
+}
+
+fn take_reply(c: DbusConn*, serial: uint32) -> DbusMsg* {
+  for i in c->qhead..c->qlen {
+    var m: DbusMsg* = c->q[i];
+    if (m->kind == DBUS_METHOD_RETURN || m->kind == DBUS_ERROR) && m->reply_serial == serial {
+      for j in i + 1..c->qlen {
+        c->q[j - 1] = c->q[j];
+      }
+      c->qlen = c->qlen - 1;
+      return m;
+    }
+  }
+  return (DbusMsg*)0;
+}
+
+fn error_of(c: DbusConn*, m: DbusMsg*) -> DbusError {
+  var it: DbusIter = dbus_iter(m);
+  var text: string = "";
+  if dbus_iter_type(&it) == 115 {
+    text = dbus_get_str(&it);
+  }
+  var e: DbusError = err2(c, m->error_name, text);
+  dbus_msg_free(m);
+  return e;
+}
+
+// Sends m (and frees it), then waits for the reply. timeout_ms < 0 means 25 s.
+// An error reply comes back as Err; its strings last until the next call.
+export fn dbus_call_msg(
+    c: DbusConn*,
+    m: DbusMsg*,
+    timeout_ms: int64
+) -> Result<DbusMsg*, DbusError> {
+  var serial: uint32 = match (dbus_send(c, m)) {
+    case Ok(s): s,
+    case Err(e): {
+      var name: string = if c->dead { E_DISCONNECTED } else { E_INVALID };
+      return Err(err2(c, name, e));
+    }
+  };
+  var limit: int64 = if timeout_ms < 0 { 25000 } else { timeout_ms };
+  var deadline: int64 = now_ms() + limit;
+  while true {
+    var r: DbusMsg* = take_reply(c, serial);
+    if r != (DbusMsg*)0 {
+      if r->kind == DBUS_ERROR {
+        return Err(error_of(c, r));
+      }
+      return Ok(r);
+    }
+    if c->dead {
+      return Err(err2(c, E_DISCONNECTED, "the connection closed"));
+    }
+    var left: int64 = deadline - now_ms();
+    if left <= 0 {
+      return Err(err2(c, E_NO_REPLY, "no reply in time"));
+    }
+    fill(c, left);
+    parse_frames(c);
+  }
+  return Err(err2(c, E_NO_REPLY, "no reply"));
+}
+
+// Sends m (and frees it); handler gets the reply or error from dbus_dispatch.
+export fn dbus_call_async(
+    c: DbusConn*,
+    m: DbusMsg*,
+    handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
+    data: rawptr
+) -> Result<uint32, string> {
+  var serial: uint32 = match (dbus_send(c, m)) {
+    case Ok(s): s,
+    case Err(e): return Err(e),
+  };
+  if !room((rawptr*)&c->pend, &c->pendcap, c->npend, sizeof(DbusiPending)) {
+    return Err("out of memory");
+  }
+  c->pend[c->npend].serial = serial;
+  c->pend[c->npend].handler = handler;
+  c->pend[c->npend].data = data;
+  c->npend = c->npend + 1;
+  return Ok(serial);
+}
+
+fn bus_call(c: DbusConn*, member: string, arg: string) -> Result<DbusMsg*, DbusError> {
+  var m: DbusMsg* = dbus_new_call(BUS, BUS_PATH, BUS, member);
+  if arg.length > 0 {
+    dbus_put_str(m, arg);
+  }
+  return dbus_call_msg(c, m, -1);
+}
+
+fn hex_digit(v: int64) -> uint8 {
+  return (uint8)(if v < 10 { 48 + v } else { 87 + v });
+}
+
+fn auth_line(c: DbusConn*, line: uint8*, cap: int64) -> int64 {
+  var n: int64 = 0;
+  var deadline: int64 = now_ms() + 25000;
+  while n < cap {
+    var left: int64 = deadline - now_ms();
+    if left <= 0 || wait_fd(c->fd, (int16)LINUX_POLLIN, left) <= 0 {
+      return -1;
+    }
+    var r: int64 = linux_read(c->fd, &line[n], 1);
+    if r == -(int64)LINUX_EINTR {
+      continue;
+    }
+    if r <= 0 {
+      return -1;
+    }
+    n = n + 1;
+    if n >= 2 && line[n - 2] == (uint8)13 && line[n - 1] == (uint8)10 {
+      return n - 2;
+    }
+  }
+  return -1;
+}
+
+fn starts(p: uint8*, n: int64, s: string) -> bool {
+  var m: int64 = (int64)s.length;
+  return n >= m && mem_equal((cstring)p, (cstring)s.chars, m) != 0;
+}
+
+fn auth(c: DbusConn*) -> string {
+  var b: DbusiBuf;
+  defer free(b.p);
+  var nb: uint8[24];
+  var uid: string = i64_to_str(syscall(sys_getuid()), &nb[0], 24);
+  if !dbusi_buf_grow(&b, 64) {
+    return "out of memory";
+  }
+  b.p[0] = (uint8)0;
+  b.len = 1;
+  bput(&b, "AUTH EXTERNAL ");
+  for i in 0..(int64)uid.length {
+    var ch: int64 = (int64)uid.chars[i];
+    var two: uint8[2];
+    two[0] = hex_digit(ch >> 4);
+    two[1] = hex_digit(ch & 15);
+    bput(&b, str_from_bytes((cstring)&two[0], 2));
+  }
+  bput(&b, "\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
+  var line: uint8[512];
+  if !send_raw(c, b.p, b.len, (uint8*)0, 0, (int32*)0, 0) {
+    return "cannot write to the bus";
+  }
+  var n: int64 = auth_line(c, &line[0], 512);
+  if n < 0 || !starts(&line[0], n, "OK ") {
+    return "the bus refused EXTERNAL authentication";
+  }
+  n = auth_line(c, &line[0], 512);
+  if n < 0 {
+    return "the bus closed during authentication";
+  }
+  c->can_fds = starts(&line[0], n, "AGREE_UNIX_FD");
+  return "";
+}
+
+fn unescape(s: string, out: uint8*, cap: int64) -> int64 {
+  var n: int64 = 0;
+  var i: int64 = 0;
+  var len: int64 = (int64)s.length;
+  while i < len {
+    if n >= cap {
+      return -1;
+    }
+    var ch: int32 = (int32)s.chars[i];
+    if ch == 37 && i + 2 < len {
+      var hi: int64 = hex_val((int32)s.chars[i + 1]);
+      var lo: int64 = hex_val((int32)s.chars[i + 2]);
+      if hi < 0 || lo < 0 {
+        return -1;
+      }
+      out[n] = (uint8)(hi * 16 + lo);
+      i = i + 3;
+    } else {
+      out[n] = s.chars[i];
+      i = i + 1;
+    }
+    n = n + 1;
+  }
+  return n;
+}
+
+fn hex_val(ch: int32) -> int64 {
+  if ch >= 48 && ch <= 57 {
+    return (int64)(ch - 48);
+  }
+  if ch >= 97 && ch <= 102 {
+    return (int64)(ch - 87);
+  }
+  if ch >= 65 && ch <= 70 {
+    return (int64)(ch - 55);
+  }
+  return -1;
+}
+
+fn unix_socket(path: string, abstract: bool) -> int64 {
+  var addr: uint8[110];
+  mem_zero((cstring)&addr[0], 110);
+  addr[0] = (uint8)1;
+  var off: int64 = if abstract { 3 } else { 2 };
+  var n: int64 = unescape(path, &addr[off], 107 - off);
+  if n <= 0 {
+    return -1;
+  }
+  // SOCK_STREAM | SOCK_CLOEXEC
+  var fd: int64 = syscall(LINUX_SYS_SOCKET, 1, 1 | 524288, 0);
+  if fd < 0 {
+    return -1;
+  }
+  var alen: int64 = if abstract { off + n } else { off + n + 1 };
+  if syscall(LINUX_SYS_CONNECT, fd, &addr[0], alen) < 0 {
+    dbusi_close_fd(fd);
+    return -1;
+  }
+  return fd;
+}
+
+fn value_of(entry: string, key: string) -> string {
+  var n: int64 = (int64)entry.length;
+  var k: int64 = (int64)key.length;
+  var i: int64 = 5;
+  while i < n {
+    var j: int64 = i;
+    while j < n && (int32)entry.chars[j] != 44 {
+      j = j + 1;
+    }
+    var here: cstring = (cstring)&entry.chars[i];
+    if j - i > k && (int32)entry.chars[i + k] == 61 && mem_equal(here, (cstring)key.chars, k) != 0 {
+      return str_slice(entry, i + k + 1, j - i - k - 1);
+    }
+    i = j + 1;
+  }
+  return "";
+}
+
+fn conn_new(fd: int64) -> DbusConn* {
+  var c: DbusConn* = (DbusConn*)alloc_zeroed(sizeof(DbusConn));
+  if c == (DbusConn*)0 {
+    dbusi_close_fd(fd);
+    return c;
+  }
+  c->fd = fd;
+  c->next_id = 1;
+  return c;
+}
+
+// Connects to a bus address such as "unix:path=/run/user/1000/bus",
+// authenticates and says Hello. Entries split by ';' are tried in turn.
+export fn dbus_connect(address: string) -> Result<DbusConn*, string> {
+  var why: string = "no usable address";
+  var n: int64 = (int64)address.length;
+  var i: int64 = 0;
+  while i < n {
+    var j: int64 = i;
+    while j < n && (int32)address.chars[j] != 59 {
+      j = j + 1;
+    }
+    var entry: string = str_slice(address, i, j - i);
+    i = j + 1;
+    if !starts(entry.chars, (int64)entry.length, "unix:") {
+      continue;
+    }
+    var path: string = value_of(entry, "path");
+    var abstract: bool = false;
+    if path.length == 0 {
+      path = value_of(entry, "abstract");
+      abstract = true;
+    }
+    if path.length == 0 {
+      continue;
+    }
+    var fd: int64 = unix_socket(path, abstract);
+    if fd < 0 {
+      why = "cannot connect to the bus socket";
+      continue;
+    }
+    var c: DbusConn* = conn_new(fd);
+    if c == (DbusConn*)0 {
+      return Err("out of memory");
+    }
+    var e: string = auth(c);
+    if e.length > 0 {
+      dbus_disconnect(c);
+      why = e;
+      continue;
+    }
+    var r: DbusMsg* = match (bus_call(c, "Hello", "")) {
+      case Ok(v): v,
+      case Err(he): {
+        dbus_disconnect(c);
+        why = "Hello failed";
+        continue;
+      }
+    };
+    var it: DbusIter = dbus_iter(r);
+    c->name = keep(dbus_get_str(&it));
+    dbus_msg_free(r);
+    return Ok(c);
+  }
+  return Err(why);
+}
+
+export fn dbus_session() -> Result<DbusConn*, string> {
+  match (env_get("DBUS_SESSION_BUS_ADDRESS")) {
+    case Some(a): {
+      return dbus_connect(a);
+    }
+    case None: {}
+  }
+  match (env_get("XDG_RUNTIME_DIR")) {
+    case Some(d): {
+      var b: DbusiBuf;
+      defer free(b.p);
+      bput(&b, "unix:path=");
+      bput(&b, d);
+      bput(&b, "/bus");
+      if b.p == (uint8*)0 {
+        return Err("out of memory");
+      }
+      return dbus_connect(bview(&b, 0));
+    }
+    case None: {
+      return Err("DBUS_SESSION_BUS_ADDRESS is not set");
+    }
+  }
+}
+
+export fn dbus_system() -> Result<DbusConn*, string> {
+  match (env_get("DBUS_SYSTEM_BUS_ADDRESS")) {
+    case Some(a): {
+      return dbus_connect(a);
+    }
+    case None: {
+      return dbus_connect("unix:path=/var/run/dbus/system_bus_socket");
+    }
+  }
+}
+
+export fn dbus_disconnect(c: DbusConn*) {
+  if c == (DbusConn*)0 {
+    return;
+  }
+  dbusi_close_fd(c->fd);
+  for i in c->qhead..c->qlen {
+    dbus_msg_free(c->q[i]);
+  }
+  for i in 0..c->nrfds {
+    dbusi_close_fd((int64)c->rfds[i]);
+  }
+  for i in 0..c->nmatch {
+    free_match(&c->matches[i]);
+  }
+  for i in 0..c->nobj {
+    drop_kept(c->objs[i].path);
+    drop_kept(c->objs[i].iface);
+  }
+  drop_kept(c->name);
+  free(c->q);
+  free(c->rfds);
+  free(c->rbuf);
+  free(c->matches);
+  free(c->objs);
+  free(c->pend);
+  free(c->hdr.p);
+  free(c->ebuf.p);
+  free(c);
+}
+
+export fn dbus_bus_fd(c: DbusConn*) -> int64 {
+  return c->fd;
+}
+
+export fn dbus_unique_name(c: DbusConn*) -> string {
+  return c->name;
+}
+
+export fn dbus_connected(c: DbusConn*) -> bool {
+  return !c->dead;
+}
+
+// True while messages wait in the queue, so a poll on dbus_fd would miss them.
+export fn dbus_pending(c: DbusConn*) -> bool {
+  return c->qhead < c->qlen;
+}
+
+fn free_match(mt: DbusiMatch*) {
+  drop_kept(mt->rule);
+  drop_kept(mt->sender);
+  drop_kept(mt->path);
+  drop_kept(mt->iface);
+  drop_kept(mt->member);
+}
+
+fn rule_part(b: DbusiBuf*, key: string, v: string) {
+  if v.length == 0 {
+    return;
+  }
+  bput(b, ",");
+  bput(b, key);
+  bput(b, "='");
+  bput(b, v);
+  bput(b, "'");
+}
+
+fn field_ok(want: string, got: string) -> bool {
+  return want.length == 0 || want == got;
+}
+
+fn add_match(
+    c: DbusConn*,
+    sender: string,
+    path: string,
+    iface: string,
+    member: string,
+    handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
+    on_args: fn(DbusConn*, DbusValue*, rawptr) -> void,
+    decoded: bool,
+    data: rawptr
+) -> Result<int64, DbusError> {
+  var b: DbusiBuf;
+  bput(&b, "type='signal'");
+  rule_part(&b, "sender", sender);
+  rule_part(&b, "path", path);
+  rule_part(&b, "interface", iface);
+  rule_part(&b, "member", member);
+  if b.p == (uint8*)0 {
+    return Err(err2(c, E_INVALID, "out of memory"));
+  }
+  var rule: string = keep(bview(&b, 0));
+  free(b.p);
+  match (bus_call(c, "AddMatch", rule)) {
+    case Ok(r): {
+      dbus_msg_free(r);
+    }
+    case Err(e): {
+      drop_kept(rule);
+      return Err(e);
+    }
+  }
+  if !room((rawptr*)&c->matches, &c->matchcap, c->nmatch, sizeof(DbusiMatch)) {
+    drop_kept(rule);
+    return Err(err2(c, E_INVALID, "out of memory"));
+  }
+  var mt: DbusiMatch;
+  mt.id = c->next_id;
+  mt.rule = rule;
+  mt.sender = if sender.length > 0 && (int32)sender.chars[0] == 58 { keep(sender) } else { "" };
+  mt.path = keep(path);
+  mt.iface = keep(iface);
+  mt.member = keep(member);
+  mt.handler = handler;
+  mt.on_args = on_args;
+  mt.decoded = decoded;
+  mt.data = data;
+  c->matches[c->nmatch] = mt;
+  c->nmatch = c->nmatch + 1;
+  c->next_id = c->next_id + 1;
+  return Ok(mt.id);
+}
+
+fn no_msg(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
+}
+
+fn no_args(c: DbusConn*, v: DbusValue*, data: rawptr) -> void {
+}
+
+// Calls handler with the arguments of each signal that fits; empty strings
+// match anything. A sender filter that is not a unique name is left to the bus.
+export fn dbus_on_signal(
+    c: DbusConn*,
+    sender: string,
+    path: string,
+    iface: string,
+    member: string,
+    handler: fn(DbusConn*, DbusValue*, rawptr) -> void,
+    data: rawptr
+) -> Result<int64, DbusError> {
+  return add_match(c, sender, path, iface, member, &no_msg, handler, true, data);
+}
+
+// dbus_on_signal, with the handler given the whole message.
+export fn dbus_on_signal_msg(
+    c: DbusConn*,
+    sender: string,
+    path: string,
+    iface: string,
+    member: string,
+    handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
+    data: rawptr
+) -> Result<int64, DbusError> {
+  return add_match(c, sender, path, iface, member, handler, &no_args, false, data);
+}
+
+export fn dbus_off_signal(c: DbusConn*, id: int64) {
+  for i in 0..c->nmatch {
+    if c->matches[i].id == id {
+      var m: DbusMsg* = dbus_new_call(BUS, BUS_PATH, BUS, "RemoveMatch");
+      dbus_put_str(m, c->matches[i].rule);
+      m->flags = DBUS_NO_REPLY;
+      var _sent = dbus_send(c, m);
+      free_match(&c->matches[i]);
+      for j in i + 1..c->nmatch {
+        c->matches[j - 1] = c->matches[j];
+      }
+      c->nmatch = c->nmatch - 1;
+      return;
+    }
+  }
+}
+
+// Serves calls to iface on path. handler returns the reply (dbus_new_return
+// or dbus_new_error), or 0 for an unknown method.
+export fn dbus_export(
+    c: DbusConn*,
+    path: string,
+    iface: string,
+    handler: fn(DbusConn*, DbusMsg*, rawptr) -> DbusMsg*,
+    data: rawptr
+) -> bool {
+  if !dbus_path_valid(path) || iface.length == 0 {
+    return false;
+  }
+  for i in 0..c->nobj {
+    if c->objs[i].path == path && c->objs[i].iface == iface {
+      return false;
+    }
+  }
+  if !room((rawptr*)&c->objs, &c->objcap, c->nobj, sizeof(DbusiObject)) {
+    return false;
+  }
+  var o: DbusiObject;
+  o.path = keep(path);
+  o.iface = keep(iface);
+  o.handler = handler;
+  o.data = data;
+  c->objs[c->nobj] = o;
+  c->nobj = c->nobj + 1;
+  return true;
+}
+
+export fn dbus_unexport(c: DbusConn*, path: string, iface: string) {
+  for i in 0..c->nobj {
+    if c->objs[i].path == path && c->objs[i].iface == iface {
+      drop_kept(c->objs[i].path);
+      drop_kept(c->objs[i].iface);
+      for j in i + 1..c->nobj {
+        c->objs[j - 1] = c->objs[j];
+      }
+      c->nobj = c->nobj - 1;
+      return;
+    }
+  }
+}
+
+export fn dbus_request_name(
+    c: DbusConn*,
+    name: string,
+    flags: uint32
+) -> Result<uint32, DbusError> {
+  var m: DbusMsg* = dbus_new_call(BUS, BUS_PATH, BUS, "RequestName");
+  dbus_put_str(m, name);
+  dbus_put_u32(m, flags);
+  var r: DbusMsg* = match (dbus_call_msg(c, m, -1)) {
+    case Ok(v): v,
+    case Err(e): return Err(e),
+  };
+  var it: DbusIter = dbus_iter(r);
+  var code: uint32 = dbus_get_u32(&it);
+  dbus_msg_free(r);
+  return Ok(code);
+}
+
+export fn dbus_release_name(c: DbusConn*, name: string) -> Result<uint32, DbusError> {
+  var r: DbusMsg* = match (bus_call(c, "ReleaseName", name)) {
+    case Ok(v): v,
+    case Err(e): return Err(e),
+  };
+  var it: DbusIter = dbus_iter(r);
+  var code: uint32 = dbus_get_u32(&it);
+  dbus_msg_free(r);
+  return Ok(code);
+}
+
+fn reply(c: DbusConn*, call: DbusMsg*, r: DbusMsg*) {
+  if (call->flags & DBUS_NO_REPLY) != 0 {
+    dbus_msg_free(r);
+    return;
+  }
+  var _sent = dbus_send(c, r);
+}
+
+fn serve(c: DbusConn*, m: DbusMsg*) {
+  if m->iface == "org.freedesktop.DBus.Peer" && m->member == "Ping" {
+    reply(c, m, dbus_new_return(m));
+    return;
+  }
+  var seen: bool = false;
+  for i in 0..c->nobj {
+    var o: DbusiObject = c->objs[i];
+    if o.path != m->path {
+      continue;
+    }
+    seen = true;
+    if m->iface.length > 0 && o.iface != m->iface {
+      continue;
+    }
+    var r: DbusMsg* = o.handler(c, m, o.data);
+    if r == (DbusMsg*)0 {
+      r = dbus_new_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "no such method");
+    }
+    reply(c, m, r);
+    return;
+  }
+  if seen {
+    var e: string = "org.freedesktop.DBus.Error.UnknownInterface";
+    reply(c, m, dbus_new_error(m, e, "no such interface"));
+  } else {
+    reply(c, m, dbus_new_error(m, "org.freedesktop.DBus.Error.UnknownObject", "no such object"));
+  }
+}
+
+fn handle(c: DbusConn*, m: DbusMsg*) {
+  switch (m->kind) {
+    case 1: {
+      serve(c, m);
+    }
+    case 2, 3: {
+      for i in 0..c->npend {
+        if c->pend[i].serial == m->reply_serial {
+          var p: DbusiPending = c->pend[i];
+          for j in i + 1..c->npend {
+            c->pend[j - 1] = c->pend[j];
+          }
+          c->npend = c->npend - 1;
+          p.handler(c, m, p.data);
+          return;
+        }
+      }
+    }
+    case 4: {
+      var i: int64 = 0;
+      while i < c->nmatch {
+        var mt: DbusiMatch = c->matches[i];
+        i = i + 1;
+        var fits: bool = field_ok(mt.sender, m->sender) && field_ok(mt.path, m->path);
+        if fits && field_ok(mt.iface, m->iface) && field_ok(mt.member, m->member) {
+          if mt.decoded {
+            var args: DbusValue* = dbus_args(m);
+            if args != (DbusValue*)0 {
+              mt.on_args(c, args, mt.data);
+              dbus_free(args);
+            }
+          } else {
+            mt.handler(c, m, mt.data);
+          }
+        }
+      }
+    }
+    default: {}
+  }
+}
+
+// Handles queued and newly read messages: replies to async calls, signals,
+// calls to exported objects. Waits up to timeout_ms (-1 forever) when the
+// queue is empty. Returns how many it handled, or -1 once disconnected.
+export fn dbus_dispatch(c: DbusConn*, timeout_ms: int64) -> int32 {
+  if c->qhead >= c->qlen {
+    fill(c, timeout_ms);
+    parse_frames(c);
+  }
+  var n: int32 = 0;
+  while c->qhead < c->qlen {
+    var m: DbusMsg* = c->q[c->qhead];
+    c->qhead = c->qhead + 1;
+    handle(c, m);
+    if !m->kept {
+      dbus_msg_free(m);
+    }
+    n = n + 1;
+  }
+  if n == 0 && c->dead {
+    return -1;
+  }
+  return n;
+}
+
+export const DBUS_PORTAL: string = "org.freedesktop.portal.Desktop";
+export const DBUS_PORTAL_PATH: string = "/org/freedesktop/portal/desktop";
+
+const MAX_NODES: int64 = 4000000;
+
+export struct DbusArg {
+  t: int32;
+  i: int64;
+  s: string;
+  kids: DbusArg*;
+  n: int64;
+}
+
+fn arg_int(t: int32, v: int64) -> DbusArg {
+  var a: DbusArg;
+  a.t = t;
+  a.i = v;
+  return a;
+}
+
+fn arg_text(t: int32, s: string) -> DbusArg {
+  var a: DbusArg;
+  a.t = t;
+  a.s = s;
+  return a;
+}
+
+fn arg_list(t: int32, elem: string, items: DbusArg[]) -> DbusArg {
+  var a: DbusArg;
+  a.t = t;
+  a.s = elem;
+  var n: int64 = (int64)items.length;
+  if n > 0 {
+    a.kids = (DbusArg*)malloc(n * sizeof(DbusArg));
+    if a.kids != (DbusArg*)0 {
+      for i in 0..n {
+        a.kids[i] = items[i];
+      }
+      a.n = n;
+    }
+  }
+  return a;
+}
+
+export fn dbus_u8(v: uint8) -> DbusArg {
+  return arg_int(121, (int64)v);
+}
+
+export fn dbus_bool(v: bool) -> DbusArg {
+  return arg_int(98, if v { 1 } else { 0 });
+}
+
+export fn dbus_i16(v: int16) -> DbusArg {
+  return arg_int(110, (int64)v);
+}
+
+export fn dbus_u16(v: uint16) -> DbusArg {
+  return arg_int(113, (int64)v);
+}
+
+export fn dbus_i32(v: int32) -> DbusArg {
+  return arg_int(105, (int64)v);
+}
+
+export fn dbus_u32(v: uint32) -> DbusArg {
+  return arg_int(117, (int64)v);
+}
+
+export fn dbus_i64(v: int64) -> DbusArg {
+  return arg_int(120, v);
+}
+
+export fn dbus_u64(v: uint64) -> DbusArg {
+  return arg_int(116, (int64)v);
+}
+
+export fn dbus_f64(v: float64) -> DbusArg {
+  return arg_int(100, f64_bits(v));
+}
+
+export fn dbus_str(v: string) -> DbusArg {
+  return arg_text(115, v);
+}
+
+export fn dbus_path(v: string) -> DbusArg {
+  return arg_text(111, v);
+}
+
+export fn dbus_sig(v: string) -> DbusArg {
+  return arg_text(103, v);
+}
+
+export fn dbus_fd(fd: int64) -> DbusArg {
+  return arg_int(104, fd);
+}
+
+export fn dbus_var(value: DbusArg) -> DbusArg {
+  var one: DbusArg[1];
+  one[0] = value;
+  return arg_list(118, "", one);
+}
+
+export fn dbus_struct(items: DbusArg[..]) -> DbusArg {
+  return arg_list(40, "", items);
+}
+
+export fn dbus_array(elem: string, items: DbusArg[..]) -> DbusArg {
+  return arg_list(97, elem, items);
+}
+
+export fn dbus_strs(items: string[]) -> DbusArg {
+  var a: DbusArg = arg_list(97, "s", new DbusArg[0]);
+  var n: int64 = (int64)items.length;
+  if n > 0 {
+    a.kids = (DbusArg*)malloc(n * sizeof(DbusArg));
+    if a.kids != (DbusArg*)0 {
+      for i in 0..n {
+        a.kids[i] = dbus_str(items[i]);
+      }
+      a.n = n;
+    }
+  }
+  return a;
+}
+
+export fn dbus_kv(key: string, value: DbusArg) -> DbusArg {
+  var two: DbusArg[2];
+  two[0] = dbus_str(key);
+  two[1] = dbus_var(value);
+  return arg_list(123, "", two);
+}
+
+export fn dbus_dict(entries: DbusArg[..]) -> DbusArg {
+  return arg_list(97, "{{sv}", entries);
+}
+
+fn arg_free(a: DbusArg*) {
+  for i in 0..a->n {
+    arg_free(&a->kids[i]);
+  }
+  if a->kids != (DbusArg*)0 {
+    free(a->kids);
+  }
+  a->kids = (DbusArg*)0;
+  a->n = 0;
+}
+
+fn arg_sig(a: DbusArg*, b: DbusiBuf*) -> bool {
+  switch (a->t) {
+    case 97: {
+      bput(b, "a");
+      if a->s.length > 0 {
+        return bput(b, a->s);
+      }
+      return a->n > 0 && arg_sig(&a->kids[0], b);
+    }
+    case 40, 123: {
+      bput(b, if a->t == 40 { "(" } else { "{{" });
+      for i in 0..a->n {
+        if !arg_sig(&a->kids[i], b) {
+          return false;
+        }
+      }
+      return bput(b, if a->t == 40 { ")" } else { "}" });
+    }
+    default: {
+      var ch: uint8 = (uint8)a->t;
+      return bput(b, str_from_bytes((cstring)&ch, 1));
+    }
+  }
+}
+
+fn put_arg(m: DbusMsg*, a: DbusArg*) {
+  switch (a->t) {
+    case 121: { dbus_put_u8(m, (uint8)a->i); }
+    case 98: { dbus_put_bool(m, a->i != 0); }
+    case 110: { dbus_put_i16(m, (int16)a->i); }
+    case 113: { dbus_put_u16(m, (uint16)a->i); }
+    case 105: { dbus_put_i32(m, (int32)a->i); }
+    case 117: { dbus_put_u32(m, (uint32)a->i); }
+    case 120: { dbus_put_i64(m, a->i); }
+    case 116: { dbus_put_u64(m, (uint64)a->i); }
+    case 100: { dbus_put_f64(m, f64_from_bits(a->i)); }
+    case 115: { dbus_put_str(m, a->s); }
+    case 111: { dbus_put_path(m, a->s); }
+    case 103: { dbus_put_sig(m, a->s); }
+    case 104: { dbus_put_fd(m, a->i); }
+    case 118: {
+      var b: DbusiBuf;
+      if a->n != 1 || !arg_sig(&a->kids[0], &b) {
+        werr(m, "bad variant argument");
+        free(b.p);
+        return;
+      }
+      dbus_open_variant(m, bview(&b, 0));
+      free(b.p);
+      put_arg(m, &a->kids[0]);
+      dbus_end(m);
+    }
+    case 97: {
+      var b: DbusiBuf;
+      var elem: string = a->s;
+      if elem.length == 0 {
+        if a->n == 0 || !arg_sig(&a->kids[0], &b) {
+          werr(m, "an empty array needs its element type");
+          free(b.p);
+          return;
+        }
+        elem = bview(&b, 0);
+      }
+      dbus_open_array(m, elem);
+      free(b.p);
+      for i in 0..a->n {
+        put_arg(m, &a->kids[i]);
+      }
+      dbus_end(m);
+    }
+    case 40, 123: {
+      if a->t == 40 {
+        dbus_open_struct(m);
+      } else {
+        dbus_open_dict(m);
+      }
+      for i in 0..a->n {
+        put_arg(m, &a->kids[i]);
+      }
+      dbus_end(m);
+    }
+    default: {
+      werr(m, "unknown argument type");
+    }
+  }
+}
+
+fn put_args(m: DbusMsg*, args: DbusArg[]) {
+  for i in 0..(int64)args.length {
+    put_arg(m, &args[i]);
+    arg_free(&args[i]);
+  }
+}
+
+export struct DbusValue {
+  t: int32;
+  i: int64;
+  s: string;
+  kids: DbusValue*;
+  n: int64;
+  root: DbusValue*;
+  msg: DbusMsg*;
+  own: bool;
+  nodes: int64;
+  list: string[];
+  has_list: bool;
+}
+
+fn decode(it: DbusIter*, v: DbusValue*, root: DbusValue*) -> bool {
+  var t: int32 = dbus_iter_type(it);
+  v->t = t;
+  v->root = root;
+  root->nodes = root->nodes + 1;
+  if root->nodes > MAX_NODES {
+    return false;
+  }
+  switch (t) {
+    case 121: { v->i = (int64)dbus_get_u8(it); }
+    case 98: { v->i = if dbus_get_bool(it) { 1 } else { 0 }; }
+    case 110: { v->i = (int64)dbus_get_i16(it); }
+    case 113: { v->i = (int64)dbus_get_u16(it); }
+    case 105: { v->i = (int64)dbus_get_i32(it); }
+    case 117: { v->i = (int64)dbus_get_u32(it); }
+    case 120: { v->i = dbus_get_i64(it); }
+    case 116: { v->i = (int64)dbus_get_u64(it); }
+    case 100: { v->i = f64_bits(dbus_get_f64(it)); }
+    case 104: { v->i = ifixed(it, 104, 4); }
+    case 115, 111, 103: { v->s = dbus_get_str(it); }
+    default: {
+      var bytes: bool = t == 97 && byte_at(it->sig, it->spos + 1) == 121;
+      var sub: DbusIter = dbus_enter(it);
+      if bytes {
+        v->s = str_from_bytes((cstring)&sub.p[sub.pos], 0);
+        v->s.length = sub.end - sub.pos;
+        v->n = sub.end - sub.pos;
+        v->i = 1;
+      } else if !decode_list(&sub, v, root) {
+        return false;
+      }
+    }
+  }
+  return dbus_iter_ok(it);
+}
+
+fn decode_list(it: DbusIter*, v: DbusValue*, root: DbusValue*) -> bool {
+  var cap: int64 = 0;
+  while dbus_iter_type(it) != 0 {
+    if v->n == cap {
+      cap = if cap == 0 { 4 } else { cap * 2 };
+      var p: DbusValue* = (DbusValue*)realloc(v->kids, cap * sizeof(DbusValue));
+      if p == (DbusValue*)0 {
+        return false;
+      }
+      v->kids = p;
+    }
+    var z: DbusValue;
+    v->kids[v->n] = z;
+    v->n = v->n + 1;
+    if !decode(it, &v->kids[v->n - 1], root) {
+      return false;
+    }
+  }
+  return dbus_iter_ok(it);
+}
+
+fn tree_free(v: DbusValue*) {
+  if v->has_list {
+    free(v->list.data);
+  }
+  if v->kids == (DbusValue*)0 {
+    return;
+  }
+  for i in 0..v->n {
+    tree_free(&v->kids[i]);
+  }
+  free(v->kids);
+}
+
+// Frees the whole tree v belongs to, and the message when the tree owns it.
+export fn dbus_free(v: DbusValue*) {
+  if v == (DbusValue*)0 {
+    return;
+  }
+  var r: DbusValue* = v->root;
+  tree_free(r);
+  if r->own {
+    dbus_msg_free(r->msg);
+  }
+  free(r);
+}
+
+fn tree(m: DbusMsg*, own: bool) -> DbusValue* {
+  var r: DbusValue* = (DbusValue*)alloc_zeroed(sizeof(DbusValue));
+  if r == (DbusValue*)0 {
+    return r;
+  }
+  r->t = 40;
+  r->root = r;
+  r->msg = m;
+  r->own = own;
+  var it: DbusIter = dbus_iter(m);
+  if !decode_list(&it, r, r) {
+    r->own = false;
+    dbus_free(r);
+    return (DbusValue*)0;
+  }
+  return r;
+}
+
+// The arguments of m as a struct value; m stays the caller's and must outlive it.
+export fn dbus_args(m: DbusMsg*) -> DbusValue* {
+  return tree(m, false);
+}
+
+fn unwrap(v: DbusValue*) -> DbusValue* {
+  var w: DbusValue* = v;
+  while w != (DbusValue*)0 && w->t == 118 && w->n == 1 {
+    w = &w->kids[0];
+  }
+  return w;
+}
+
+export fn dbus_type(v: DbusValue*) -> int32 {
+  var w: DbusValue* = unwrap(v);
+  return if w == (DbusValue*)0 { 0 } else { w->t };
+}
+
+export fn dbus_len(v: DbusValue*) -> int64 {
+  var w: DbusValue* = unwrap(v);
+  return if w == (DbusValue*)0 { 0 } else { w->n };
+}
+
+export fn dbus_at(v: DbusValue*, i: int64) -> DbusValue* {
+  var w: DbusValue* = unwrap(v);
+  if w == (DbusValue*)0 || w->kids == (DbusValue*)0 || i < 0 || i >= w->n {
+    return (DbusValue*)0;
+  }
+  return unwrap(&w->kids[i]);
+}
+
+fn is_int(t: int32) -> bool {
+  return switch (t) {
+    case 121, 98, 110, 113, 105, 117, 120, 116: true,
+    default: false,
+  };
+}
+
+export fn dbus_as_int(v: DbusValue*) -> int64 {
+  var w: DbusValue* = unwrap(v);
+  return if w != (DbusValue*)0 && is_int(w->t) { w->i } else { 0 };
+}
+
+export fn dbus_as_u32(v: DbusValue*) -> uint32 {
+  return (uint32)dbus_as_int(v);
+}
+
+export fn dbus_as_i32(v: DbusValue*) -> int32 {
+  return (int32)dbus_as_int(v);
+}
+
+export fn dbus_as_u64(v: DbusValue*) -> uint64 {
+  return (uint64)dbus_as_int(v);
+}
+
+export fn dbus_as_bool(v: DbusValue*) -> bool {
+  return dbus_as_int(v) != 0;
+}
+
+export fn dbus_as_f64(v: DbusValue*) -> float64 {
+  var w: DbusValue* = unwrap(v);
+  if w == (DbusValue*)0 {
+    return 0.0;
+  }
+  if w->t == 100 {
+    return f64_from_bits(w->i);
+  }
+  return (float64)dbus_as_int(w);
+}
+
+export fn dbus_as_str(v: DbusValue*) -> string {
+  var w: DbusValue* = unwrap(v);
+  if w == (DbusValue*)0 || (w->t != 115 && w->t != 111 && w->t != 103) {
+    return "";
+  }
+  return w->s;
+}
+
+var g_no_strings: string[];
+
+// The strings of an "as" value as a slice that lives until dbus_free.
+export fn dbus_as_strings(v: DbusValue*) -> string[] {
+  var w: DbusValue* = unwrap(v);
+  if w == (DbusValue*)0 || w->t != 97 || w->n == 0 || w->kids == (DbusValue*)0 {
+    return g_no_strings;
+  }
+  if !w->has_list {
+    w->list = new string[w->n];
+    w->has_list = true;
+    for i in 0..w->n {
+      w->list[i] = dbus_as_str(&w->kids[i]);
+    }
+  }
+  return w->list;
+}
+
+// The bytes of an "ay" value; empty for anything else.
+export fn dbus_as_bytes(v: DbusValue*) -> string {
+  var w: DbusValue* = unwrap(v);
+  if w == (DbusValue*)0 || w->t != 97 || w->i != 1 {
+    return "";
+  }
+  return w->s;
+}
+
+// A new descriptor the caller closes, or -1.
+export fn dbus_as_fd(v: DbusValue*) -> int64 {
+  var w: DbusValue* = unwrap(v);
+  if w == (DbusValue*)0 || w->t != 104 {
+    return -1;
+  }
+  var m: DbusMsg* = w->root->msg;
+  if w->i < 0 || w->i >= m->nfds {
+    return -1;
+  }
+  return dbusi_dup((int64)m->fds[w->i]);
+}
+
+// The value under key in a dict such as "a{sv}", or 0.
+export fn dbus_get(d: DbusValue*, key: string) -> DbusValue* {
+  var w: DbusValue* = unwrap(d);
+  if w == (DbusValue*)0 || w->t != 97 || w->kids == (DbusValue*)0 {
+    return (DbusValue*)0;
+  }
+  for i in 0..w->n {
+    var e: DbusValue* = &w->kids[i];
+    if e->t == 123 && e->n == 2 && e->kids[0].s == key {
+      return unwrap(&e->kids[1]);
+    }
+  }
+  return (DbusValue*)0;
+}
+
+export fn dbus_has(d: DbusValue*, key: string) -> bool {
+  return dbus_get(d, key) != (DbusValue*)0;
+}
+
+export fn dbus_dict_u32(d: DbusValue*, key: string) -> uint32 {
+  return dbus_as_u32(dbus_get(d, key));
+}
+
+export fn dbus_dict_i32(d: DbusValue*, key: string) -> int32 {
+  return dbus_as_i32(dbus_get(d, key));
+}
+
+export fn dbus_dict_u64(d: DbusValue*, key: string) -> uint64 {
+  return dbus_as_u64(dbus_get(d, key));
+}
+
+export fn dbus_dict_bool(d: DbusValue*, key: string) -> bool {
+  return dbus_as_bool(dbus_get(d, key));
+}
+
+export fn dbus_dict_f64(d: DbusValue*, key: string) -> float64 {
+  return dbus_as_f64(dbus_get(d, key));
+}
+
+export fn dbus_dict_str(d: DbusValue*, key: string) -> string {
+  return dbus_as_str(dbus_get(d, key));
+}
+
+export fn dbus_dict_fd(d: DbusValue*, key: string) -> int64 {
+  return dbus_as_fd(dbus_get(d, key));
+}
+
+fn reply_tree(c: DbusConn*, r: DbusMsg*) -> Result<DbusValue*, DbusError> {
+  var v: DbusValue* = tree(r, true);
+  if v == (DbusValue*)0 {
+    dbus_msg_free(r);
+    return Err(err2(c, E_INVALID, "the reply is too large to decode; use dbus_call_msg"));
+  }
+  return Ok(v);
+}
+
+// Calls a method and waits up to 25 s. The reply's arguments come back as a
+// struct value that dbus_free frees.
+export fn dbus_call(
+    c: DbusConn*,
+    dest: string,
+    path: string,
+    iface: string,
+    member: string,
+    args: DbusArg[..]
+) -> Result<DbusValue*, DbusError> {
+  var m: DbusMsg* = dbus_new_call(dest, path, iface, member);
+  if m == (DbusMsg*)0 {
+    return Err(err2(c, E_INVALID, "out of memory"));
+  }
+  put_args(m, args);
+  var r: DbusMsg* = match (dbus_call_msg(c, m, -1)) {
+    case Ok(v): v,
+    case Err(e): return Err(e),
+  };
+  return reply_tree(c, r);
+}
+
+export fn dbus_emit(
+    c: DbusConn*,
+    path: string,
+    iface: string,
+    member: string,
+    args: DbusArg[..]
+) -> Result<uint32, DbusError> {
+  var m: DbusMsg* = dbus_new_signal(path, iface, member);
+  if m == (DbusMsg*)0 {
+    return Err(err2(c, E_INVALID, "out of memory"));
+  }
+  put_args(m, args);
+  return match (dbus_send(c, m)) {
+    case Ok(s): Ok(s),
+    case Err(e): Err(err2(c, if c->dead { E_DISCONNECTED } else { E_INVALID }, e)),
+  };
+}
+
+// A method return for call carrying args, for an exported handler to return.
+export fn dbus_reply(call: DbusMsg*, args: DbusArg[..]) -> DbusMsg* {
+  var r: DbusMsg* = dbus_new_return(call);
+  if r != (DbusMsg*)0 {
+    put_args(r, args);
+  }
+  return r;
+}
+
+struct PortalWait {
+  done: bool;
+  msg: DbusMsg*;
+}
+
+fn portal_response(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
+  var w: PortalWait* = (PortalWait*)data;
+  if !w->done {
+    w->done = true;
+    w->msg = m;
+    m->kept = true;
+  }
+}
+
+var g_token: int64 = 0;
+
+fn add_entry(opts: DbusArg*, key: string, value: string) {
+  for i in 0..opts->n {
+    if opts->kids[i].n == 2 && opts->kids[i].kids[0].s == key {
+      return;
+    }
+  }
+  var p: DbusArg* = (DbusArg*)realloc(opts->kids, (opts->n + 1) * sizeof(DbusArg));
+  if p == (DbusArg*)0 {
+    return;
+  }
+  opts->kids = p;
+  opts->kids[opts->n] = dbus_kv(key, dbus_str(value));
+  opts->n = opts->n + 1;
+}
+
+fn listen(c: DbusConn*, path: string, w: PortalWait*) -> Result<int64, DbusError> {
+  var req: string = "org.freedesktop.portal.Request";
+  var h: fn(DbusConn*, DbusMsg*, rawptr) -> void = &portal_response;
+  return dbus_on_signal_msg(c, DBUS_PORTAL, path, req, "Response", h, (rawptr)w);
+}
+
+// Calls a portal method that answers through a Request object: adds the
+// handle_token (and session_handle_token for CreateSession) to the options
+// dict, waits for the Response signal while dispatching other messages, and
+// returns its results dict, which dbus_free frees. A refusal is an Err.
+export fn dbus_portal_call(
+    c: DbusConn*,
+    iface: string,
+    member: string,
+    args: DbusArg[..]
+) -> Result<DbusValue*, DbusError> {
+  g_token = g_token + 1;
+  var nb: uint8[24];
+  var b: DbusiBuf;
+  defer free(b.p);
+  bput(&b, "mettle");
+  bput(&b, i64_to_str(g_token, &nb[0], 24));
+  var tlen: int64 = b.len;
+  bput(&b, DBUS_PORTAL_PATH);
+  bput(&b, "/request/");
+  var name: string = c->name;
+  for i in 1..(int64)name.length {
+    var ch: uint8 = if name.chars[i] == (uint8)46 { (uint8)95 } else { name.chars[i] };
+    bput(&b, str_from_bytes((cstring)&ch, 1));
+  }
+  bput(&b, "/");
+  if b.p == (uint8*)0 || !dbusi_buf_grow(&b, tlen) {
+    return Err(err2(c, E_INVALID, "out of memory"));
+  }
+  mem_copy((cstring)&b.p[b.len], (cstring)b.p, tlen);
+  b.len = b.len + tlen;
+  var token: string = str_from_bytes((cstring)b.p, tlen);
+  var path: string = str_from_bytes((cstring)&b.p[tlen], b.len - tlen);
+  var opts: int64 = -1;
+  for i in 0..(int64)args.length {
+    if args[i].t == 97 && args[i].s == "{{sv}" {
+      opts = i;
+    }
+  }
+  var extra: DbusArg = dbus_dict();
+  var o: DbusArg* = if opts >= 0 { &args[opts] } else { &extra };
+  add_entry(o, "handle_token", token);
+  if member == "CreateSession" {
+    add_entry(o, "session_handle_token", token);
+  }
+  var m: DbusMsg* = dbus_new_call(DBUS_PORTAL, DBUS_PORTAL_PATH, iface, member);
+  if m == (DbusMsg*)0 {
+    arg_free(&extra);
+    return Err(err2(c, E_INVALID, "out of memory"));
+  }
+  put_args(m, args);
+  if opts < 0 {
+    put_arg(m, &extra);
+  }
+  arg_free(&extra);
+  var w: PortalWait;
+  var id: int64 = match (listen(c, path, &w)) {
+    case Ok(v): v,
+    case Err(e): {
+      dbus_msg_free(m);
+      return Err(e);
+    }
+  };
+  var r: DbusMsg* = match (dbus_call_msg(c, m, -1)) {
+    case Ok(v): v,
+    case Err(e): {
+      dbus_off_signal(c, id);
+      return Err(e);
+    }
+  };
+  var it: DbusIter = dbus_iter(r);
+  var handle: string = dbus_get_str(&it);
+  if handle.length > 0 && handle != path && !w.done {
+    dbus_off_signal(c, id);
+    id = match (listen(c, handle, &w)) {
+      case Ok(v): v,
+      case Err(e): {
+        dbus_msg_free(r);
+        return Err(e);
+      }
+    };
+  }
+  dbus_msg_free(r);
+  while !w.done {
+    if dbus_dispatch(c, -1) < 0 {
+      dbus_off_signal(c, id);
+      return Err(err2(c, E_DISCONNECTED, "the connection closed"));
+    }
+  }
+  dbus_off_signal(c, id);
+  var v: DbusValue* = match (reply_tree(c, w.msg)) {
+    case Ok(x): x,
+    case Err(e): return Err(e),
+  };
+  var code: uint32 = dbus_as_u32(dbus_at(v, 0));
+  if code != (uint32)0 {
+    dbus_free(v);
+    if code == (uint32)1 {
+      return Err(err2(c, "org.freedesktop.portal.Error.Cancelled", "the user cancelled"));
+    }
+    return Err(err2(c, "org.freedesktop.portal.Error.Failed", "the portal could not do it"));
+  }
+  return Ok(dbus_at(v, 1));
+}

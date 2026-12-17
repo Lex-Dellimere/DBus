@@ -1,0 +1,38 @@
+// Opens a screen stream through the desktop portal, with the cursor sent as metadata.
+import "std/core";
+import "dbus/dbus";
+
+const CAST: string = "org.freedesktop.portal.ScreenCast";
+const MONITOR_AND_WINDOW: uint32 = 3;
+const CURSOR_AS_METADATA: uint32 = 4;
+
+export struct Stream {
+  fd: int64;
+  node: uint32;
+}
+
+export fn open_stream(c: DbusConn*) -> Result<Stream, DbusError> {
+  var s: DbusValue* = try dbus_portal_call(c, CAST, "CreateSession", dbus_dict());
+  defer dbus_free(s);
+  var session: DbusArg = dbus_path(dbus_dict_str(s, "session_handle"));
+  var types: DbusArg = dbus_kv("types", dbus_u32(MONITOR_AND_WINDOW));
+  var cursor: DbusArg = dbus_kv("cursor_mode", dbus_u32(CURSOR_AS_METADATA));
+  dbus_free(try dbus_portal_call(c, CAST, "SelectSources", session, dbus_dict(types, cursor)));
+  var no_parent: DbusArg = dbus_str("");
+  var started: DbusValue* = try dbus_portal_call(c, CAST, "Start", session, no_parent, dbus_dict());
+  defer dbus_free(started);
+  var r: DbusValue* = try dbus_call(
+    c,
+    DBUS_PORTAL,
+    DBUS_PORTAL_PATH,
+    CAST,
+    "OpenPipeWireRemote",
+    session,
+    dbus_dict()
+  );
+  defer dbus_free(r);
+  var st: Stream;
+  st.node = dbus_as_u32(dbus_at(dbus_at(dbus_get(started, "streams"), 0), 0));
+  st.fd = dbus_as_fd(dbus_at(r, 0));
+  return Ok(st);
+}

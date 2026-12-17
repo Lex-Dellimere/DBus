@@ -9,7 +9,7 @@ import "std/linux";
 import "std/linux_sys";
 import "dbus/dbus";
 import "tutil";
-import "../examples/screencast/portal.mettle";
+import "../examples/screencast/stream.mettle";
 
 const DESKTOP: string = "/org/freedesktop/portal/desktop";
 const SESSION: string = "/org/freedesktop/portal/desktop/session/1_2/vnsession";
@@ -124,13 +124,15 @@ fn client(addr: string) -> int32 {
       return 1;
     }
   };
-  var node: uint32 = 0;
-  var fd: int64 = screencast_open(c, &node);
+  var st: Stream = match (open_stream(c)) {
+    case Ok(v): v,
+    case Err(e): {
+      println("{e.name}: {e.text}");
+      return 1;
+    }
+  };
   dbus_disconnect(c);
-  if fd < 0 {
-    return 1;
-  }
-  println("fd ok {fd >= 0} node {node}");
+  println("fd ok {st.fd >= 0} node {st.node}");
   return 0;
 }
 
