@@ -31,11 +31,13 @@ fn open_stream(c: DbusConn*, node: uint32*) -> Result<int64, DbusError> {
   var session: DbusArg = dbus_path(dbus_dict_str(s, "session_handle"));
   var types: DbusArg = dbus_kv("types", dbus_u32(MONITOR_AND_WINDOW));
   var cursor: DbusArg = dbus_kv("cursor_mode", dbus_u32(CURSOR_AS_METADATA));
+
   dbus_free(try dbus_portal_call(c, CAST, "SelectSources", session, dbus_dict(types, cursor)));
   var st: DbusValue* = try dbus_portal_call(c, CAST, "Start", session, dbus_str(""), dbus_dict());
+
   *node = dbus_as_u32(dbus_at(dbus_at(dbus_get(st, "streams"), 0), 0));
-  var r: DbusValue* = try dbus_call(c, DBUS_PORTAL, DBUS_PORTAL_PATH, CAST,
-    "OpenPipeWireRemote", session, dbus_dict());
+  var r: DbusValue* = try dbus_call(c, DBUS_PORTAL, DBUS_PORTAL_PATH, CAST, "OpenPipeWireRemote", session, dbus_dict());
+
   return Ok(dbus_as_fd(dbus_at(r, 0)));
 }
 
@@ -44,11 +46,13 @@ fn main() -> int32 {
     case Ok(v): v,
     case Err(e): return 1,
   };
+
   var node: uint32 = 0;
   match (open_stream(c, &node)) {
     case Ok(fd): { println("pipewire fd {fd} node {node}"); }
     case Err(e): { println("{e.name}: {e.text}"); }
   }
+
   return 0;
 }
 ```
