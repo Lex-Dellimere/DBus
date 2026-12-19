@@ -392,7 +392,6 @@ fn test_signals(a: DbusConn*, b: DbusConn*) {
   t_ok("no queue left", !dbus_pending(a));
 }
 
-
 fn test_values() {
   var call: DbusMsg* = dbus_new_call(NAME, PATH, IFACE, "X");
   call->serial = 5;

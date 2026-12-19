@@ -53,7 +53,6 @@ fn dbusi_wr32(p: uint8*, o: int64, v: int64) {
   p[o + 3] = (uint8)((v >> 24) & 255);
 }
 
-// std/linux_sys lacks these three; socket() is 41 on x86_64 and 198 on aarch64.
 fn sys_sendmsg() -> int64 {
   return if LINUX_SYS_SOCKET == 41 { 46 } else { 211 };
 }
@@ -98,7 +97,6 @@ fn byte_at(s: uint8*, i: int64) -> int32 {
   return (int32)s[i];
 }
 
-// End of the complete type at pos, or -1. Depth limits are from the spec.
 fn dbusi_sig_end(s: uint8*, n: int64, pos: int64, ad: int32, sd: int32) -> int64 {
   if pos >= n {
     return -1;
@@ -145,7 +143,6 @@ fn dbusi_sig_end(s: uint8*, n: int64, pos: int64, ad: int32, sd: int32) -> int64
   return -1;
 }
 
-// A dict entry is only valid right after 'a', so it is measured from there.
 fn elem_end(s: uint8*, n: int64, pos: int64) -> int64 {
   if pos > 0 && byte_at(s, pos) == 123 {
     return dbusi_sig_end(s, n, pos - 1, 0, 0);
@@ -248,8 +245,6 @@ fn text_ok(p: uint8*, n: int64) -> bool {
   return utf8_valid(str_from_bytes((cstring)p, n));
 }
 
-// Checks (and with swap set, byte-swaps) one value of type s[spos]. Returns
-// the end of the type in s, or -1 for malformed data.
 fn dbusi_walk(w: DbusiWalk*, s: uint8*, sn: int64, spos: int64, depth: int32) -> int64 {
   if depth > DBUS_MAX_DEPTH || spos >= sn {
     return -1;
@@ -398,7 +393,6 @@ fn dbusi_walk(w: DbusiWalk*, s: uint8*, sn: int64, spos: int64, depth: int32) ->
   }
 }
 
-// Checks a whole body against a signature: every value present, nothing left over.
 fn dbusi_walk_all(w: DbusiWalk*, s: uint8*, sn: int64) -> bool {
   var q: int64 = 0;
   while q < sn {
@@ -411,12 +405,12 @@ fn dbusi_walk_all(w: DbusiWalk*, s: uint8*, sn: int64) -> bool {
 }
 
 fn dbusi_iter_make(
-    p: uint8*,
-    pos: int64,
-    end: int64,
-    sig: uint8*,
-    sn: int64,
-    bad: int32*
+  p: uint8*,
+  pos: int64,
+  end: int64,
+  sig: uint8*,
+  sn: int64,
+  bad: int32*
 ) -> DbusIter {
   var it: DbusIter;
   it.p = p;
@@ -547,7 +541,6 @@ export fn dbus_get_str(it: DbusIter*) -> string {
   return s;
 }
 
-// A duplicate of the descriptor, which the caller closes; -1 on error.
 export fn dbus_get_fd(it: DbusIter*) -> int64 {
   var i: int64 = ifixed(it, 104, 4);
   if *it->bad != 0 || i >= it->nfds {
@@ -585,8 +578,6 @@ export fn dbus_skip(it: DbusIter*) {
   iskip_raw(it);
 }
 
-// A reader for the array, struct, dict entry or variant at the cursor; the
-// cursor moves past it.
 export fn dbus_enter(it: DbusIter*) -> DbusIter {
   var sub: DbusIter = *it;
   sub.arr = false;
@@ -645,7 +636,6 @@ export fn dbus_enter(it: DbusIter*) -> DbusIter {
   return sub;
 }
 
-// The complete type at the cursor, such as "a{sv}"; empty at the end.
 export fn dbus_iter_sig(it: DbusIter*) -> string {
   if dbus_iter_type(it) == 0 {
     return "";
@@ -948,7 +938,6 @@ export fn dbus_put_sig(m: DbusMsg*, s: string) {
   m->len = m->len + n + 2;
 }
 
-// Sends a duplicate of fd; the caller keeps its own.
 export fn dbus_put_fd(m: DbusMsg*, fd: int64) {
   if m->nfds >= 253 {
     werr(m, "too many descriptors");
@@ -1082,7 +1071,6 @@ export fn dbus_iter(m: DbusMsg*) -> DbusIter {
   return it;
 }
 
-// Empty when the built body is well formed, else what is wrong with it.
 fn dbusi_ready(m: DbusMsg*) -> string {
   if m->werr.length > 0 {
     return m->werr;
@@ -1184,7 +1172,6 @@ fn bfield_u32(b: DbusiBuf*, code: int32, v: int64) {
   b->len = b->len + 8;
 }
 
-// Writes the header for m into b, padded to 8; false when memory runs out.
 fn dbusi_header(m: DbusMsg*, b: DbusiBuf*) -> bool {
   b->len = 0;
   if !dbusi_buf_grow(b, 16) {
@@ -1217,7 +1204,6 @@ fn dbusi_header(m: DbusMsg*, b: DbusiBuf*) -> bool {
   return true;
 }
 
-// The whole message as bytes, header and body, in a block the caller frees.
 export fn dbus_msg_encode(m: DbusMsg*, serial: uint32) -> Result<string, string> {
   var e: string = dbusi_ready(m);
   if e.length > 0 {
@@ -1239,7 +1225,6 @@ fn rd32e(p: uint8*, o: int64, swap: bool) -> int64 {
   return dbusi_rd32(p, o);
 }
 
-// Total size of the message that starts at p (16 bytes at least), or -1.
 fn dbusi_frame_size(p: uint8*) -> int64 {
   var c: int32 = (int32)p[0];
   if c != 108 && c != 66 {
@@ -1270,8 +1255,6 @@ fn field_type(code: int32) -> int32 {
   };
 }
 
-// Takes ownership of buf (len bytes) and reads the header. The body is
-// checked later by dbusi_check_body, once the descriptors are attached.
 fn dbusi_parse_header(buf: uint8*, len: int64) -> Result<DbusMsg*, string> {
   if len < 16 {
     free(buf);
@@ -1385,7 +1368,6 @@ fn dbusi_check_body(m: DbusMsg*) -> bool {
   return dbusi_walk_all(&w, m->sig.chars, (int64)m->sig.length);
 }
 
-// Parses one whole message from n bytes, without descriptors.
 export fn dbus_msg_parse(p: uint8*, n: int64) -> Result<DbusMsg*, string> {
   if n < 16 || n > DBUS_MAX_MSG {
     return Err("bad message length");
@@ -1501,8 +1483,6 @@ fn room(p: rawptr*, cap: int64*, n: int64, size: int64) -> bool {
   return true;
 }
 
-
-
 fn bput(b: DbusiBuf*, s: string) -> bool {
   var n: int64 = (int64)s.length;
   if !dbusi_buf_grow(b, n + 1) {
@@ -1555,13 +1535,13 @@ fn wait_fd(fd: int64, events: int16, timeout_ms: int64) -> int64 {
 }
 
 fn send_raw(
-    c: DbusConn*,
-    a: uint8*,
-    an: int64,
-    b: uint8*,
-    bn: int64,
-    fds: int32*,
-    nfds: int64
+  c: DbusConn*,
+  a: uint8*,
+  an: int64,
+  b: uint8*,
+  bn: int64,
+  fds: int32*,
+  nfds: int64
 ) -> bool {
   var total: int64 = an + bn;
   var sent: int64 = 0;
@@ -1603,7 +1583,6 @@ fn send_raw(
       msg[4] = (int64)&cbuf[0];
       msg[5] = dbusi_align(clen, 8);
     }
-    // MSG_NOSIGNAL: a closed bus gives EPIPE, not SIGPIPE.
     var r: int64 = syscall(sys_sendmsg(), c->fd, &msg[0], 0x4000);
     if r == -(int64)LINUX_EINTR {
       continue;
@@ -1634,7 +1613,6 @@ fn push_fd(c: DbusConn*, fd: int64) {
   c->nrfds = c->nrfds + 1;
 }
 
-// Reads what the socket has, waiting up to timeout_ms (-1 forever).
 fn fill(c: DbusConn*, timeout_ms: int64) {
   if c->dead {
     return;
@@ -1672,7 +1650,6 @@ fn fill(c: DbusConn*, timeout_ms: int64) {
   msg[4] = (int64)&cbuf[0];
   msg[5] = 4096;
   msg[6] = 0;
-  // MSG_DONTWAIT | MSG_CMSG_CLOEXEC
   var r: int64 = syscall(sys_recvmsg(), c->fd, &msg[0], 0x40 | 0x40000000);
   if r == -(int64)LINUX_EAGAIN || r == -(int64)LINUX_EINTR {
     return;
@@ -1697,7 +1674,6 @@ fn fill(c: DbusConn*, timeout_ms: int64) {
     }
     o = o + dbusi_align(len, 8);
   }
-  // MSG_CTRUNC: descriptors were lost, so the stream can no longer be trusted.
   if (msg[6] & 8) != 0 {
     fail_conn(c);
   }
@@ -1717,7 +1693,6 @@ fn enqueue(c: DbusConn*, m: DbusMsg*) {
   c->qlen = c->qlen + 1;
 }
 
-// Moves every whole message in the read buffer to the queue.
 fn parse_frames(c: DbusConn*) {
   while !c->dead && c->rlen - c->rpos >= 16 {
     var total: int64 = dbusi_frame_size(&c->rbuf[c->rpos]);
@@ -1786,7 +1761,6 @@ fn parse_frames(c: DbusConn*) {
   }
 }
 
-// Sends m and frees it. Returns the serial it went out with.
 export fn dbus_send(c: DbusConn*, m: DbusMsg*) -> Result<uint32, string> {
   if m == (DbusMsg*)0 {
     return Err("out of memory");
@@ -1846,12 +1820,10 @@ fn error_of(c: DbusConn*, m: DbusMsg*) -> DbusError {
   return e;
 }
 
-// Sends m (and frees it), then waits for the reply. timeout_ms < 0 means 25 s.
-// An error reply comes back as Err; its strings last until the next call.
 export fn dbus_call_msg(
-    c: DbusConn*,
-    m: DbusMsg*,
-    timeout_ms: int64
+  c: DbusConn*,
+  m: DbusMsg*,
+  timeout_ms: int64
 ) -> Result<DbusMsg*, DbusError> {
   var serial: uint32 = match (dbus_send(c, m)) {
     case Ok(s): s,
@@ -1883,12 +1855,11 @@ export fn dbus_call_msg(
   return Err(err2(c, E_NO_REPLY, "no reply"));
 }
 
-// Sends m (and frees it); handler gets the reply or error from dbus_dispatch.
 export fn dbus_call_async(
-    c: DbusConn*,
-    m: DbusMsg*,
-    handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
-    data: rawptr
+  c: DbusConn*,
+  m: DbusMsg*,
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
+  data: rawptr
 ) -> Result<uint32, string> {
   var serial: uint32 = match (dbus_send(c, m)) {
     case Ok(s): s,
@@ -2027,7 +1998,6 @@ fn unix_socket(path: string, abstract: bool) -> int64 {
   if n <= 0 {
     return -1;
   }
-  // SOCK_STREAM | SOCK_CLOEXEC
   var fd: int64 = syscall(LINUX_SYS_SOCKET, 1, 1 | 524288, 0);
   if fd < 0 {
     return -1;
@@ -2069,8 +2039,6 @@ fn conn_new(fd: int64) -> DbusConn* {
   return c;
 }
 
-// Connects to a bus address such as "unix:path=/run/user/1000/bus",
-// authenticates and says Hello. Entries split by ';' are tried in turn.
 export fn dbus_connect(address: string) -> Result<DbusConn*, string> {
   var why: string = "no usable address";
   var n: int64 = (int64)address.length;
@@ -2203,7 +2171,6 @@ export fn dbus_connected(c: DbusConn*) -> bool {
   return !c->dead;
 }
 
-// True while messages wait in the queue, so a poll on dbus_fd would miss them.
 export fn dbus_pending(c: DbusConn*) -> bool {
   return c->qhead < c->qlen;
 }
@@ -2232,15 +2199,15 @@ fn field_ok(want: string, got: string) -> bool {
 }
 
 fn add_match(
-    c: DbusConn*,
-    sender: string,
-    path: string,
-    iface: string,
-    member: string,
-    handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
-    on_args: fn(DbusConn*, DbusValue*, rawptr) -> void,
-    decoded: bool,
-    data: rawptr
+  c: DbusConn*,
+  sender: string,
+  path: string,
+  iface: string,
+  member: string,
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
+  on_args: fn(DbusConn*, DbusValue*, rawptr) -> void,
+  decoded: bool,
+  data: rawptr
 ) -> Result<int64, DbusError> {
   var b: DbusiBuf;
   bput(&b, "type='signal'");
@@ -2289,29 +2256,26 @@ fn no_msg(c: DbusConn*, m: DbusMsg*, data: rawptr) -> void {
 fn no_args(c: DbusConn*, v: DbusValue*, data: rawptr) -> void {
 }
 
-// Calls handler with the arguments of each signal that fits; empty strings
-// match anything. A sender filter that is not a unique name is left to the bus.
 export fn dbus_on_signal(
-    c: DbusConn*,
-    sender: string,
-    path: string,
-    iface: string,
-    member: string,
-    handler: fn(DbusConn*, DbusValue*, rawptr) -> void,
-    data: rawptr
+  c: DbusConn*,
+  sender: string,
+  path: string,
+  iface: string,
+  member: string,
+  handler: fn(DbusConn*, DbusValue*, rawptr) -> void,
+  data: rawptr
 ) -> Result<int64, DbusError> {
   return add_match(c, sender, path, iface, member, &no_msg, handler, true, data);
 }
 
-// dbus_on_signal, with the handler given the whole message.
 export fn dbus_on_signal_msg(
-    c: DbusConn*,
-    sender: string,
-    path: string,
-    iface: string,
-    member: string,
-    handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
-    data: rawptr
+  c: DbusConn*,
+  sender: string,
+  path: string,
+  iface: string,
+  member: string,
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> void,
+  data: rawptr
 ) -> Result<int64, DbusError> {
   return add_match(c, sender, path, iface, member, handler, &no_args, false, data);
 }
@@ -2333,14 +2297,12 @@ export fn dbus_off_signal(c: DbusConn*, id: int64) {
   }
 }
 
-// Serves calls to iface on path. handler returns the reply (dbus_new_return
-// or dbus_new_error), or 0 for an unknown method.
 export fn dbus_export(
-    c: DbusConn*,
-    path: string,
-    iface: string,
-    handler: fn(DbusConn*, DbusMsg*, rawptr) -> DbusMsg*,
-    data: rawptr
+  c: DbusConn*,
+  path: string,
+  iface: string,
+  handler: fn(DbusConn*, DbusMsg*, rawptr) -> DbusMsg*,
+  data: rawptr
 ) -> bool {
   if !dbus_path_valid(path) || iface.length == 0 {
     return false;
@@ -2378,9 +2340,9 @@ export fn dbus_unexport(c: DbusConn*, path: string, iface: string) {
 }
 
 export fn dbus_request_name(
-    c: DbusConn*,
-    name: string,
-    flags: uint32
+  c: DbusConn*,
+  name: string,
+  flags: uint32
 ) -> Result<uint32, DbusError> {
   var m: DbusMsg* = dbus_new_call(BUS, BUS_PATH, BUS, "RequestName");
   dbus_put_str(m, name);
@@ -2485,9 +2447,6 @@ fn handle(c: DbusConn*, m: DbusMsg*) {
   }
 }
 
-// Handles queued and newly read messages: replies to async calls, signals,
-// calls to exported objects. Waits up to timeout_ms (-1 forever) when the
-// queue is empty. Returns how many it handled, or -1 once disconnected.
 export fn dbus_dispatch(c: DbusConn*, timeout_ms: int64) -> int32 {
   if c->qhead >= c->qlen {
     fill(c, timeout_ms);
@@ -2834,7 +2793,6 @@ fn tree_free(v: DbusValue*) {
   free(v->kids);
 }
 
-// Frees the whole tree v belongs to, and the message when the tree owns it.
 export fn dbus_free(v: DbusValue*) {
   if v == (DbusValue*)0 {
     return;
@@ -2865,7 +2823,6 @@ fn tree(m: DbusMsg*, own: bool) -> DbusValue* {
   return r;
 }
 
-// The arguments of m as a struct value; m stays the caller's and must outlive it.
 export fn dbus_args(m: DbusMsg*) -> DbusValue* {
   return tree(m, false);
 }
@@ -2945,7 +2902,6 @@ export fn dbus_as_str(v: DbusValue*) -> string {
 
 var g_no_strings: string[];
 
-// The strings of an "as" value as a slice that lives until dbus_free.
 export fn dbus_as_strings(v: DbusValue*) -> string[] {
   var w: DbusValue* = unwrap(v);
   if w == (DbusValue*)0 || w->t != 97 || w->n == 0 || w->kids == (DbusValue*)0 {
@@ -2961,7 +2917,6 @@ export fn dbus_as_strings(v: DbusValue*) -> string[] {
   return w->list;
 }
 
-// The bytes of an "ay" value; empty for anything else.
 export fn dbus_as_bytes(v: DbusValue*) -> string {
   var w: DbusValue* = unwrap(v);
   if w == (DbusValue*)0 || w->t != 97 || w->i != 1 {
@@ -2970,7 +2925,6 @@ export fn dbus_as_bytes(v: DbusValue*) -> string {
   return w->s;
 }
 
-// A new descriptor the caller closes, or -1.
 export fn dbus_as_fd(v: DbusValue*) -> int64 {
   var w: DbusValue* = unwrap(v);
   if w == (DbusValue*)0 || w->t != 104 {
@@ -2983,7 +2937,6 @@ export fn dbus_as_fd(v: DbusValue*) -> int64 {
   return dbusi_dup((int64)m->fds[w->i]);
 }
 
-// The value under key in a dict such as "a{sv}", or 0.
 export fn dbus_get(d: DbusValue*, key: string) -> DbusValue* {
   var w: DbusValue* = unwrap(d);
   if w == (DbusValue*)0 || w->t != 97 || w->kids == (DbusValue*)0 {
@@ -3039,15 +2992,13 @@ fn reply_tree(c: DbusConn*, r: DbusMsg*) -> Result<DbusValue*, DbusError> {
   return Ok(v);
 }
 
-// Calls a method and waits up to 25 s. The reply's arguments come back as a
-// struct value that dbus_free frees.
 export fn dbus_call(
-    c: DbusConn*,
-    dest: string,
-    path: string,
-    iface: string,
-    member: string,
-    args: DbusArg[..]
+  c: DbusConn*,
+  dest: string,
+  path: string,
+  iface: string,
+  member: string,
+  args: DbusArg[..]
 ) -> Result<DbusValue*, DbusError> {
   var m: DbusMsg* = dbus_new_call(dest, path, iface, member);
   if m == (DbusMsg*)0 {
@@ -3062,11 +3013,11 @@ export fn dbus_call(
 }
 
 export fn dbus_emit(
-    c: DbusConn*,
-    path: string,
-    iface: string,
-    member: string,
-    args: DbusArg[..]
+  c: DbusConn*,
+  path: string,
+  iface: string,
+  member: string,
+  args: DbusArg[..]
 ) -> Result<uint32, DbusError> {
   var m: DbusMsg* = dbus_new_signal(path, iface, member);
   if m == (DbusMsg*)0 {
@@ -3079,7 +3030,6 @@ export fn dbus_emit(
   };
 }
 
-// A method return for call carrying args, for an exported handler to return.
 export fn dbus_reply(call: DbusMsg*, args: DbusArg[..]) -> DbusMsg* {
   var r: DbusMsg* = dbus_new_return(call);
   if r != (DbusMsg*)0 {
@@ -3125,15 +3075,11 @@ fn listen(c: DbusConn*, path: string, w: PortalWait*) -> Result<int64, DbusError
   return dbus_on_signal_msg(c, DBUS_PORTAL, path, req, "Response", h, (rawptr)w);
 }
 
-// Calls a portal method that answers through a Request object: adds the
-// handle_token (and session_handle_token for CreateSession) to the options
-// dict, waits for the Response signal while dispatching other messages, and
-// returns its results dict, which dbus_free frees. A refusal is an Err.
 export fn dbus_portal_call(
-    c: DbusConn*,
-    iface: string,
-    member: string,
-    args: DbusArg[..]
+  c: DbusConn*,
+  iface: string,
+  member: string,
+  args: DbusArg[..]
 ) -> Result<DbusValue*, DbusError> {
   g_token = g_token + 1;
   var nb: uint8[24];
